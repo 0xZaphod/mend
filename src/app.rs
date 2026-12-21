@@ -1,0 +1,946 @@
+//! The editor window: open an image, paint over what should go, and the model fills it in.
+
+use crate::engine::{Backend, Device, Engine};
+use crate::models::{self, MODELS, ModelId};
+use anyhow::Result;
+use eframe::egui::{
+    self, Align2, Color32, ColorImage, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, TextureHandle,
+    TextureOptions, Vec2, pos2, vec2,
+};
+use image::{GrayImage, Luma, RgbaImage};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+/// Largest texture side we upload; bigger photos are shown downscaled (editing stays full-res).
+const MAX_TEX: u32 = 8192;
+const MAX_UNDO: usize = 30;
+const MASK_COLOR: Color32 = Color32::from_rgba_premultiplied(110, 60, 200, 150);
+
+pub fn run(initial: Option<PathBuf>) -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Mend")
+            .with_app_id("mend")
+            .with_inner_size([1280.0, 860.0])
+            .with_min_inner_size([640.0, 420.0])
+            .with_drag_and_drop(true)
+            .with_icon(app_icon()),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Mend",
+        options,
+        Box::new(move |cc| {
+            let mut app = MendApp::new(cc);
+            if let Some(p) = initial {
+                app.open(&cc.egui_ctx, &p);
+            }
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+fn app_icon() -> egui::IconData {
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png")).map(|i| i.to_rgba8()).unwrap_or_default();
+    egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Settings {
+    model: ModelId,
+    device: Device,
+    brush: f32,
+    auto_run: bool,
+    last_dir: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { model: ModelId::Lama, device: Device::Auto, brush: 40.0, auto_run: true, last_dir: None }
+    }
+}
+
+// ---------------------------------------------------------------- background work
+
+enum Job {
+    Load(ModelId, Device),
+    Inpaint { image: RgbaImage, mask: GrayImage, model: ModelId, device: Device },
+}
+
+enum Event {
+    Loaded(ModelId, Result<Backend, String>),
+    Inpainted(Result<(RgbaImage, Backend, Duration), String>),
+    Progress(ModelId, f32),
+    Downloaded(ModelId, Result<(), String>),
+}
+
+fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> Sender<Job> {
+    let (jtx, jrx) = channel::<Job>();
+    std::thread::Builder::new()
+        .name("mend-inference".into())
+        .spawn(move || {
+            let mut engine: Option<Engine> = None;
+            for job in jrx {
+                let ev = match job {
+                    Job::Load(m, d) => Event::Loaded(m, with_engine(&mut engine, d, |e| e.load(m))),
+                    Job::Inpaint { image, mask, model, device } => {
+                        let t = Instant::now();
+                        Event::Inpainted(with_engine(&mut engine, device, |e| {
+                            e.inpaint(&image, &mask, model).map(|(img, b)| (img, b, t.elapsed()))
+                        }))
+                    }
+                };
+                let _ = tx.send(ev);
+                ctx.request_repaint();
+            }
+        })
+        .expect("spawn worker");
+    jtx
+}
+
+fn with_engine<T>(slot: &mut Option<Engine>, device: Device, f: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T, String> {
+    if slot.is_none() {
+        *slot = Some(Engine::new(device).map_err(|e| format!("{e:#}"))?);
+    }
+    let e = slot.as_mut().unwrap();
+    e.set_device(device);
+    f(e).map_err(|e| format!("{e:#}"))
+}
+
+// ---------------------------------------------------------------- document
+
+struct Doc {
+    path: PathBuf,
+    save_path: Option<PathBuf>,
+    image: RgbaImage,
+    original: RgbaImage,
+    mask: GrayImage,
+    mask_empty: bool,
+    /// Display texture scale relative to image pixels (1.0 unless the image exceeds MAX_TEX).
+    tex_scale: f32,
+    tex: TextureHandle,
+    orig_tex: Option<TextureHandle>,
+    mask_tex: TextureHandle,
+    undo: Vec<RgbaImage>,
+    redo: Vec<RgbaImage>,
+    dirty: bool,
+}
+
+impl Doc {
+    fn new(ctx: &egui::Context, path: PathBuf, image: RgbaImage) -> Self {
+        let (w, h) = image.dimensions();
+        let tex_scale = (MAX_TEX as f32 / w.max(h) as f32).min(1.0);
+        let tex = ctx.load_texture("image", to_color_image(&image, tex_scale), TextureOptions::LINEAR);
+        let [tw, th] = tex.resolution();
+        let mask_tex = ctx.load_texture("mask", ColorImage::filled([tw, th], Color32::TRANSPARENT), TextureOptions::LINEAR);
+        Self {
+            path,
+            save_path: None,
+            original: image.clone(),
+            mask: GrayImage::new(w, h),
+            mask_empty: true,
+            image,
+            tex_scale,
+            tex,
+            orig_tex: None,
+            mask_tex,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            dirty: false,
+        }
+    }
+
+    fn size(&self) -> Vec2 {
+        vec2(self.image.width() as f32, self.image.height() as f32)
+    }
+
+    fn set_image(&mut self, img: RgbaImage) {
+        self.image = img;
+        self.tex.set(to_color_image(&self.image, self.tex_scale), TextureOptions::LINEAR);
+    }
+
+    fn clear_mask(&mut self) {
+        if self.mask_empty {
+            return;
+        }
+        self.mask.fill(0);
+        self.mask_empty = true;
+        let [tw, th] = self.mask_tex.resolution();
+        self.mask_tex.set(ColorImage::filled([tw, th], Color32::TRANSPARENT), TextureOptions::LINEAR);
+    }
+
+    /// Paints a round dab into the mask and refreshes that part of the overlay texture.
+    fn dab_line(&mut self, a: Pos2, b: Pos2, radius: f32) {
+        let (w, h) = self.mask.dimensions();
+        let steps = ((b - a).length() / (radius * 0.3).max(0.5)).ceil().max(1.0) as usize;
+        let r2 = radius * radius;
+        for s in 0..=steps {
+            let c = a + (b - a) * (s as f32 / steps as f32);
+            let x0 = (c.x - radius).floor().max(0.0) as u32;
+            let y0 = (c.y - radius).floor().max(0.0) as u32;
+            let x1 = ((c.x + radius).ceil() as i64).clamp(0, w as i64) as u32;
+            let y1 = ((c.y + radius).ceil() as i64).clamp(0, h as i64) as u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let d = vec2(x as f32 + 0.5 - c.x, y as f32 + 0.5 - c.y);
+                    if d.length_sq() <= r2 {
+                        self.mask.put_pixel(x, y, Luma([255]));
+                        self.mask_empty = false;
+                    }
+                }
+            }
+        }
+        // Dirty rectangle of the whole segment, in texture pixels.
+        let s = self.tex_scale;
+        let [tw, th] = self.mask_tex.resolution();
+        let lo = |v: f32| ((v - radius - 1.0) * s).floor().max(0.0) as usize;
+        let tx0 = lo(a.x.min(b.x)).min(tw);
+        let ty0 = lo(a.y.min(b.y)).min(th);
+        let tx1 = ((((a.x.max(b.x)) + radius + 1.0) * s).ceil() as usize).min(tw);
+        let ty1 = ((((a.y.max(b.y)) + radius + 1.0) * s).ceil() as usize).min(th);
+        if tx1 <= tx0 || ty1 <= ty0 {
+            return;
+        }
+        let mut pixels = Vec::with_capacity((tx1 - tx0) * (ty1 - ty0));
+        for ty in ty0..ty1 {
+            for tx in tx0..tx1 {
+                let mx = (((tx as f32 + 0.5) / s) as u32).min(w - 1);
+                let my = (((ty as f32 + 0.5) / s) as u32).min(h - 1);
+                pixels.push(if self.mask.get_pixel(mx, my).0[0] > 127 { MASK_COLOR } else { Color32::TRANSPARENT });
+            }
+        }
+        self.mask_tex.set_partial([tx0, ty0], ColorImage::new([tx1 - tx0, ty1 - ty0], pixels), TextureOptions::LINEAR);
+    }
+}
+
+fn to_color_image(img: &RgbaImage, scale: f32) -> ColorImage {
+    if scale < 1.0 {
+        let w = ((img.width() as f32 * scale).round() as u32).max(1);
+        let h = ((img.height() as f32 * scale).round() as u32).max(1);
+        let small = image::imageops::resize(img, w, h, image::imageops::FilterType::Triangle);
+        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], small.as_raw())
+    } else {
+        ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
+    }
+}
+
+pub fn save_image(img: &RgbaImage, path: &Path) -> Result<()> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => {
+            let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+            let f = std::io::BufWriter::new(std::fs::File::create(path)?);
+            image::codecs::jpeg::JpegEncoder::new_with_quality(f, 95).encode_image(&rgb)?;
+        }
+        "bmp" => image::DynamicImage::ImageRgba8(img.clone()).to_rgb8().save(path)?,
+        _ => img.save(path)?,
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- app
+
+struct View {
+    zoom: f32,
+    /// Screen offset of the image's top-left corner from the canvas' top-left.
+    pan: Vec2,
+    fit: bool,
+    center: bool,
+}
+
+struct MendApp {
+    s: Settings,
+    doc: Option<Doc>,
+    view: View,
+    jobs: Sender<Job>,
+    events: Receiver<Event>,
+    events_tx: Sender<Event>,
+    busy: Option<String>,
+    backend: Option<(ModelId, Backend)>,
+    downloading: Option<(ModelId, f32)>,
+    status: String,
+    error: Option<String>,
+    stroke_last: Option<Pos2>,
+    compare: bool,
+    title: String,
+    canvas_rect: Rect,
+    #[cfg(feature = "selftest")]
+    selftest: Option<selftest::Script>,
+}
+
+impl MendApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let s: Settings = cc.storage.and_then(|st| eframe::get_value(st, eframe::APP_KEY)).unwrap_or_default();
+        let (etx, erx) = channel();
+        let jobs = spawn_worker(cc.egui_ctx.clone(), etx.clone());
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let mut app = Self {
+            s,
+            doc: None,
+            view: View { zoom: 1.0, pan: Vec2::ZERO, fit: true, center: false },
+            jobs,
+            events: erx,
+            events_tx: etx,
+            busy: None,
+            backend: None,
+            downloading: None,
+            status: String::new(),
+            error: None,
+            stroke_last: None,
+            compare: false,
+            title: String::new(),
+            canvas_rect: Rect::NOTHING,
+            #[cfg(feature = "selftest")]
+            selftest: selftest::Script::from_env(),
+        };
+        app.warm_up();
+        app
+    }
+
+    /// Loads the selected model in the background so the first erase is quick.
+    fn warm_up(&mut self) {
+        if models::is_downloaded(self.s.model) && self.busy.is_none() {
+            self.busy = Some(format!("Loading {}…", self.s.model.info().name));
+            let _ = self.jobs.send(Job::Load(self.s.model, self.s.device));
+        }
+    }
+
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Open image")
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"]);
+        if let Some(d) = &self.s.last_dir {
+            dlg = dlg.set_directory(d);
+        }
+        if let Some(p) = dlg.pick_file() {
+            self.open(ctx, &p);
+        }
+    }
+
+    fn open(&mut self, ctx: &egui::Context, path: &Path) {
+        match image::open(path) {
+            Ok(img) => {
+                self.doc = Some(Doc::new(ctx, path.to_path_buf(), img.to_rgba8()));
+                self.view.fit = true;
+                self.s.last_dir = path.parent().map(Path::to_path_buf);
+                self.status = format!("Opened {}", path.display());
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("Couldn't open {}: {e}", path.display())),
+        }
+    }
+
+    fn save(&mut self, save_as: bool) {
+        let Some(doc) = &mut self.doc else { return };
+        let target = match (&doc.save_path, save_as) {
+            (Some(p), false) => Some(p.clone()),
+            _ => {
+                let stem = doc.path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+                let ext = doc.path.extension().and_then(|s| s.to_str()).unwrap_or("png");
+                let ext = if image::ImageFormat::from_extension(ext).is_some_and(|f| f.can_write()) { ext } else { "png" };
+                let mut dlg = rfd::FileDialog::new()
+                    .set_title("Save image")
+                    .set_file_name(format!("{stem}_mend.{ext}"))
+                    .add_filter("PNG", &["png"])
+                    .add_filter("JPEG", &["jpg", "jpeg"])
+                    .add_filter("WebP", &["webp"]);
+                if let Some(d) = doc.path.parent() {
+                    dlg = dlg.set_directory(d);
+                }
+                dlg.save_file()
+            }
+        };
+        let Some(p) = target else { return };
+        match save_image(&doc.image, &p) {
+            Ok(()) => {
+                self.status = format!("Saved {}", p.display());
+                doc.save_path = Some(p);
+                doc.dirty = false;
+            }
+            Err(e) => self.error = Some(format!("Couldn't save: {e:#}")),
+        }
+    }
+
+    fn run_inpaint(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        if doc.mask_empty || self.busy.is_some() {
+            return;
+        }
+        if !models::is_downloaded(self.s.model) {
+            self.error = Some(format!("{} isn't downloaded yet; use the Download button.", self.s.model.info().name));
+            return;
+        }
+        self.busy = Some(format!("Removing with {}…", self.s.model.info().name));
+        let _ = self.jobs.send(Job::Inpaint {
+            image: doc.image.clone(),
+            mask: doc.mask.clone(),
+            model: self.s.model,
+            device: self.s.device,
+        });
+    }
+
+    fn start_download(&mut self, ctx: &egui::Context, id: ModelId) {
+        if self.downloading.is_some() {
+            return;
+        }
+        self.downloading = Some((id, 0.0));
+        let tx = self.events_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut last = Instant::now();
+            let r = models::download(id, |d, t| {
+                if last.elapsed() > Duration::from_millis(100) {
+                    last = Instant::now();
+                    let _ = tx.send(Event::Progress(id, d as f32 / t.max(1) as f32));
+                    ctx.request_repaint();
+                }
+            });
+            let _ = tx.send(Event::Downloaded(id, r.map(|_| ()).map_err(|e| format!("{e:#}"))));
+            ctx.request_repaint();
+        });
+    }
+
+    fn undo(&mut self) {
+        let Some(doc) = &mut self.doc else { return };
+        if !doc.mask_empty {
+            doc.clear_mask();
+        } else if let Some(prev) = doc.undo.pop() {
+            let cur = std::mem::replace(&mut doc.image, prev.clone());
+            doc.redo.push(cur);
+            doc.set_image(prev);
+            doc.dirty = true;
+        }
+    }
+
+    fn redo(&mut self) {
+        let Some(doc) = &mut self.doc else { return };
+        if let Some(next) = doc.redo.pop() {
+            let cur = std::mem::replace(&mut doc.image, next.clone());
+            doc.undo.push(cur);
+            doc.set_image(next);
+            doc.dirty = true;
+        }
+    }
+
+    fn handle_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.events.try_recv() {
+            match ev {
+                Event::Loaded(m, r) => {
+                    self.busy = None;
+                    match r {
+                        Ok(b) => self.backend = Some((m, b)),
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                Event::Inpainted(r) => {
+                    self.busy = None;
+                    match r {
+                        Ok((img, b, took)) => {
+                            self.backend = Some((self.s.model, b));
+                            self.status = format!("Done in {:.2}s on {}", took.as_secs_f32(), b.label());
+                            if let Some(doc) = &mut self.doc {
+                                let prev = std::mem::replace(&mut doc.image, img.clone());
+                                doc.undo.push(prev);
+                                if doc.undo.len() > MAX_UNDO {
+                                    doc.undo.remove(0);
+                                }
+                                doc.redo.clear();
+                                doc.set_image(img);
+                                doc.clear_mask();
+                                doc.dirty = true;
+                            }
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                Event::Progress(id, p) => self.downloading = Some((id, p)),
+                Event::Downloaded(id, r) => {
+                    self.downloading = None;
+                    match r {
+                        Ok(()) => {
+                            self.status = format!("{} downloaded", id.info().name);
+                            if id == self.s.model {
+                                self.warm_up();
+                            }
+                        }
+                        Err(e) => self.error = Some(format!("Download failed: {e}")),
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let cmd = Modifiers::COMMAND;
+        // egui matches Shift loosely, so check the Shift variants first.
+        let (save_as, save, redo, undo, open, run, esc, bigger, smaller, fit, one) = ctx.input_mut(|i| {
+            let save_as = i.consume_key(cmd | Modifiers::SHIFT, Key::S);
+            let save = i.consume_key(cmd, Key::S);
+            let redo = i.consume_key(cmd | Modifiers::SHIFT, Key::Z) || i.consume_key(cmd, Key::Y);
+            let undo = i.consume_key(cmd, Key::Z);
+            (
+                save_as,
+                save,
+                redo,
+                undo,
+                i.consume_key(cmd, Key::O),
+                i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::Escape),
+                i.consume_key(Modifiers::NONE, Key::CloseBracket),
+                i.consume_key(Modifiers::NONE, Key::OpenBracket),
+                i.consume_key(Modifiers::NONE, Key::Num0),
+                i.consume_key(Modifiers::NONE, Key::Num1),
+            )
+        });
+        if save_as {
+            self.save(true);
+        } else if save {
+            self.save(false);
+        }
+        if redo {
+            self.redo();
+        } else if undo {
+            self.undo();
+        }
+        if open {
+            self.open_dialog(ctx);
+        }
+        if run {
+            self.run_inpaint();
+        }
+        if esc && let Some(d) = &mut self.doc {
+            d.clear_mask();
+        }
+        if bigger {
+            self.s.brush = (self.s.brush * 1.2).min(400.0);
+        }
+        if smaller {
+            self.s.brush = (self.s.brush / 1.2).max(4.0);
+        }
+        if fit {
+            self.view.fit = true;
+        }
+        if one && self.doc.is_some() {
+            // 100%: one image pixel per physical screen pixel.
+            self.view.zoom = 1.0 / ctx.pixels_per_point();
+            self.view.fit = false;
+            self.view.center = true;
+        }
+        self.compare = ctx.input(|i| i.key_down(Key::C)) && !ctx.egui_wants_keyboard_input();
+    }
+}
+
+impl eframe::App for MendApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        #[cfg(feature = "selftest")]
+        if self.selftest.is_some() {
+            return;
+        }
+        eframe::set_value(storage, eframe::APP_KEY, &self.s);
+    }
+
+    #[cfg(feature = "selftest")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        selftest::step(self, ctx, raw);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.handle_events(&ctx);
+        if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
+            self.open(&ctx, &p);
+        }
+        self.shortcuts(&ctx);
+        self.update_title(&ctx);
+
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| self.toolbar(ui));
+            ui.add_space(2.0);
+        });
+        egui::Panel::bottom("status").show(ui, |ui| self.statusbar(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::from_gray(24)))
+            .show(ui, |ui| {
+                if self.doc.is_some() {
+                    self.canvas(ui);
+                } else {
+                    self.welcome(ui);
+                }
+            });
+        self.error_window(&ctx);
+        if self.busy.is_some() || self.downloading.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+}
+
+impl MendApp {
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let title = match &self.doc {
+            Some(d) => {
+                let name = d.path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+                format!("{}{name} — Mend", if d.dirty { "• " } else { "" })
+            }
+            None => "Mend".into(),
+        };
+        if self.title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let has_doc = self.doc.is_some();
+        if ui.button("Open").on_hover_text("Open image (Ctrl+O)").clicked() {
+            self.open_dialog(&ctx);
+        }
+        if ui.add_enabled(has_doc, egui::Button::new("Save")).on_hover_text("Save (Ctrl+S, Ctrl+Shift+S to save as)").clicked() {
+            self.save(false);
+        }
+        ui.separator();
+        let can_undo = self.doc.as_ref().is_some_and(|d| !d.undo.is_empty() || !d.mask_empty);
+        let can_redo = self.doc.as_ref().is_some_and(|d| !d.redo.is_empty());
+        if ui.add_enabled(can_undo, egui::Button::new("Undo")).on_hover_text("Undo (Ctrl+Z)").clicked() {
+            self.undo();
+        }
+        if ui.add_enabled(can_redo, egui::Button::new("Redo")).on_hover_text("Redo (Ctrl+Shift+Z)").clicked() {
+            self.redo();
+        }
+        ui.separator();
+
+        ui.label("Model");
+        let prev_model = self.s.model;
+        egui::ComboBox::from_id_salt("model").selected_text(self.s.model.info().name).show_ui(ui, |ui| {
+            for m in MODELS {
+                let mark = if models::is_downloaded(m.id) { "" } else { "  (not downloaded)" };
+                ui.selectable_value(&mut self.s.model, m.id, format!("{}{mark}", m.name)).on_hover_text(m.blurb);
+            }
+        });
+        if self.s.model != prev_model {
+            self.backend = None;
+            self.warm_up();
+        }
+        self.download_widget(ui, self.s.model);
+        ui.separator();
+
+        ui.label("Brush");
+        ui.add(egui::Slider::new(&mut self.s.brush, 4.0..=400.0).logarithmic(true).suffix(" px"))
+            .on_hover_text("Brush size ( [ and ] )");
+        ui.checkbox(&mut self.s.auto_run, "Auto").on_hover_text("Remove as soon as you release the mouse");
+        let can_run = self.busy.is_none() && self.doc.as_ref().is_some_and(|d| !d.mask_empty);
+        if ui.add_enabled(can_run, egui::Button::new("Remove")).on_hover_text("Run on the painted area (Enter)").clicked() {
+            self.run_inpaint();
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let prev = self.s.device;
+            egui::ComboBox::from_id_salt("device").selected_text(self.s.device.label()).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.s.device, Device::Auto, "Auto").on_hover_text("GPU if available, else CPU");
+                ui.selectable_value(&mut self.s.device, Device::Gpu, "GPU").on_hover_text("WebGPU: AMD, NVIDIA, Intel and Apple GPUs");
+                ui.selectable_value(&mut self.s.device, Device::Cpu, "CPU");
+            });
+            if self.s.device != prev {
+                self.backend = None;
+                self.warm_up();
+            }
+            ui.label("Device");
+        });
+    }
+
+    fn download_widget(&mut self, ui: &mut egui::Ui, id: ModelId) {
+        match self.downloading {
+            Some((d, p)) if d == id => {
+                ui.add(egui::ProgressBar::new(p).desired_width(140.0).show_percentage().text(format!("{} {:.0}%", id.info().name, p * 100.0)));
+            }
+            _ if !models::is_downloaded(id) => {
+                let mb = id.info().size as f32 / 1e6;
+                if ui
+                    .add_enabled(self.downloading.is_none(), egui::Button::new(format!("Download ({mb:.0} MB)")))
+                    .clicked()
+                {
+                    self.start_download(&ui.ctx().clone(), id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn statusbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if let Some(b) = &self.busy {
+                ui.spinner();
+                ui.label(b);
+            } else {
+                ui.label(&self.status);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some((m, b)) = self.backend {
+                    ui.label(format!("{} on {}", m.info().name, b.label()));
+                    ui.separator();
+                }
+                if let Some(d) = &self.doc {
+                    ui.label(format!("{}×{}  {:.0}%", d.image.width(), d.image.height(), self.view.zoom * ui.ctx().pixels_per_point() * 100.0));
+                    ui.separator();
+                }
+                ui.weak("Scroll: zoom · Right/middle drag or Space: pan · Hold C: compare · [ ]: brush");
+            });
+        });
+    }
+
+    fn error_window(&mut self, ctx: &egui::Context) {
+        let Some(err) = self.error.clone() else { return };
+        let mut close = false;
+        egui::Window::new("Something went wrong")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(480.0);
+                ui.label(err);
+                ui.add_space(6.0);
+                if ui.button("OK").clicked() {
+                    close = true;
+                }
+            });
+        if close {
+            self.error = None;
+        }
+    }
+
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.25).max(20.0));
+            ui.heading(egui::RichText::new("Mend").size(36.0).strong());
+            ui.label("Paint over anything you want gone. AI fills in the background.");
+            ui.add_space(16.0);
+            if ui.add(egui::Button::new(egui::RichText::new("Open image…").size(18.0)).min_size(vec2(200.0, 40.0))).clicked() {
+                self.open_dialog(&ctx);
+            }
+            ui.add_space(6.0);
+            ui.weak(if hovering { "Drop to open" } else { "…or drop an image onto the window" });
+            ui.add_space(24.0);
+            ui.label(egui::RichText::new("Models").strong());
+            for m in MODELS {
+                ui.horizontal(|ui| {
+                    // Centre each row manually.
+                    ui.add_space((ui.available_width() - 460.0).max(0.0) / 2.0);
+                    ui.label(egui::RichText::new(m.name).strong());
+                    ui.weak(m.blurb);
+                    if models::is_downloaded(m.id) {
+                        ui.label("ready");
+                    } else {
+                        self.download_widget(ui, m.id);
+                    }
+                });
+            }
+        });
+    }
+
+    fn canvas(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        self.canvas_rect = rect;
+        let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+        let Some(doc) = &mut self.doc else { return };
+        let size = doc.size();
+        let v = &mut self.view;
+        if v.fit {
+            v.zoom = (rect.width() / size.x).min(rect.height() / size.y).min(1.0) * 0.96;
+            v.fit = false;
+            v.center = true;
+        }
+        if v.center {
+            v.pan = (rect.size() - size * v.zoom) / 2.0;
+            v.center = false;
+        }
+
+        // Zoom around the pointer.
+        if resp.hovered() {
+            let (scroll, pinch, hover) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.pointer.hover_pos()));
+            let factor = pinch * (scroll * 0.0015).exp();
+            if let Some(h) = hover
+                && (factor - 1.0).abs() > 1e-4
+            {
+                let p = h - rect.min;
+                let img_pt = (p - v.pan) / v.zoom;
+                v.zoom = (v.zoom * factor).clamp(0.01, 40.0);
+                v.pan = p - img_pt * v.zoom;
+            }
+        }
+        // Pan.
+        let space = ui.input(|i| i.key_down(Key::Space));
+        if resp.dragged_by(PointerButton::Middle) || resp.dragged_by(PointerButton::Secondary) || (space && resp.dragged_by(PointerButton::Primary)) {
+            v.pan += resp.drag_delta();
+        }
+        if resp.is_pointer_button_down_on() {
+            resp.request_focus(); // keep Space from activating a focused toolbar button
+        }
+
+        let img_rect = Rect::from_min_size(rect.min + v.pan, size * v.zoom);
+        let painter = ui.painter_at(rect);
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let tex = if self.compare {
+            doc.orig_tex
+                .get_or_insert_with(|| ui.ctx().load_texture("original", to_color_image(&doc.original, doc.tex_scale), TextureOptions::LINEAR))
+                .id()
+        } else {
+            doc.tex.id()
+        };
+        painter.rect_filled(img_rect, 0.0, Color32::from_gray(40));
+        painter.image(tex, img_rect, uv, Color32::WHITE);
+        if !self.compare {
+            painter.image(doc.mask_tex.id(), img_rect, uv, Color32::WHITE);
+        } else {
+            painter.text(rect.left_top() + vec2(12.0, 12.0), Align2::LEFT_TOP, "Original", egui::FontId::proportional(16.0), Color32::WHITE);
+        }
+
+        // Paint the mask.
+        let mut stroke_done = false;
+        let painting = self.busy.is_none()
+            && !space
+            && !self.compare
+            && resp.is_pointer_button_down_on()
+            && ui.input(|i| i.pointer.primary_down() && !i.pointer.secondary_down() && !i.pointer.middle_down());
+        if painting {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                let ip = ((pos - img_rect.min) / v.zoom).to_pos2();
+                let last = self.stroke_last.unwrap_or(ip);
+                doc.dab_line(last, ip, self.s.brush / 2.0 / v.zoom);
+                self.stroke_last = Some(ip);
+            }
+        } else if self.stroke_last.take().is_some() {
+            stroke_done = true;
+        }
+
+        // Brush cursor.
+        if let Some(h) = resp.hover_pos()
+            && !space
+        {
+            let r = self.s.brush / 2.0;
+            painter.circle_stroke(h, r, Stroke::new(3.0, Color32::from_black_alpha(160)));
+            painter.circle_stroke(h, r, Stroke::new(1.5, Color32::WHITE));
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+        } else if space && resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+
+        if let Some(b) = &self.busy {
+            painter.rect_filled(img_rect.intersect(rect), 0.0, Color32::from_black_alpha(90));
+            let c = rect.center();
+            painter.text(c, Align2::CENTER_CENTER, b, egui::FontId::proportional(20.0), Color32::WHITE);
+        }
+
+        if stroke_done && self.s.auto_run {
+            self.run_inpaint();
+        }
+    }
+}
+
+/// Scripted end-to-end check (cargo feature `selftest`, env `MEND_SELFTEST=<out dir>`):
+/// paints a stroke through synthetic pointer events, waits for the model, and saves
+/// screenshots of the app's own framebuffer.
+#[cfg(feature = "selftest")]
+mod selftest {
+    use super::*;
+    use egui::{Event, ViewportCommand};
+
+    pub struct Script {
+        out: PathBuf,
+        frame: u32,
+        stage: u32,
+        /// Image-space points of the stroke.
+        points: Vec<Pos2>,
+    }
+
+    impl Script {
+        pub fn from_env() -> Option<Self> {
+            let out = PathBuf::from(std::env::var_os("MEND_SELFTEST")?);
+            let pts = std::env::var("MEND_SELFTEST_STROKE").unwrap_or_else(|_| "860,420;1060,420;1060,580;860,580;960,500".into());
+            let points = pts
+                .split(';')
+                .filter_map(|p| p.split_once(','))
+                .map(|(x, y)| pos2(x.parse().unwrap(), y.parse().unwrap()))
+                .collect();
+            Some(Self { out, frame: 0, stage: 0, points })
+        }
+    }
+
+    fn shot(ctx: &egui::Context, path: PathBuf) {
+        ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+            let [w, h] = img.resolution();
+            let rgba: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
+            if let Some(i) = RgbaImage::from_raw(w as u32, h as u32, rgba) {
+                let _ = i.save(&path);
+                eprintln!("selftest: wrote {}", path.display());
+            }
+        })));
+    }
+
+    pub fn step(app: &mut MendApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Some(sc) = app.selftest.as_mut() else { return };
+        sc.frame += 1;
+        ctx.request_repaint();
+        let to_screen = |p: Pos2, v: &View, r: Rect| r.min + v.pan + p.to_vec2() * v.zoom;
+        let (v, r) = (&app.view, app.canvas_rect);
+        let ready = app.busy.is_none() && app.doc.is_some() && r.is_positive();
+        match sc.stage {
+            0 if ready && sc.frame > 30 => {
+                shot(ctx, sc.out.join("1-open.png"));
+                app.s.brush = 60.0;
+                app.s.auto_run = true;
+                sc.stage = 1;
+                sc.frame = 0;
+            }
+            1 if sc.frame > 5 => {
+                let p = to_screen(sc.points[0], v, r);
+                raw.events.push(Event::PointerMoved(p));
+                raw.events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+                sc.stage = 2;
+                sc.frame = 0;
+            }
+            2 => {
+                // Walk the polyline, ~6 frames per segment.
+                let seg = (sc.frame / 6) as usize;
+                if seg + 1 < sc.points.len() {
+                    let t = (sc.frame % 6) as f32 / 6.0;
+                    let a = sc.points[seg];
+                    let b = sc.points[seg + 1];
+                    raw.events.push(Event::PointerMoved(to_screen(a + (b - a) * t, v, r)));
+                } else {
+                    shot(ctx, sc.out.join("2-mask.png"));
+                    sc.stage = 3;
+                    sc.frame = 0;
+                }
+            }
+            3 if sc.frame > 3 => {
+                let p = to_screen(*sc.points.last().unwrap(), v, r);
+                raw.events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                // Move the pointer off the image so the brush cursor isn't in the shot.
+                raw.events.push(Event::PointerGone);
+                sc.stage = 4;
+                sc.frame = 0;
+            }
+            4 if sc.frame > 3 && app.busy.is_none() => {
+                if let Some(e) = &app.error {
+                    eprintln!("selftest: error: {e}");
+                }
+                if let Some(d) = &app.doc {
+                    let _ = d.image.save(sc.out.join("3-result-image.png"));
+                    eprintln!("selftest: undo depth {} status '{}'", d.undo.len(), app.status);
+                }
+                shot(ctx, sc.out.join("3-done.png"));
+                sc.stage = 5;
+                sc.frame = 0;
+            }
+            5 if sc.frame > 10 => ctx.send_viewport_cmd(ViewportCommand::Close),
+            _ => {}
+        }
+    }
+}

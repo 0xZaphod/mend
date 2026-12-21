@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7c4dff"/>
+      <stop offset="1" stop-color="#3d1a99"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <!-- mountains (the "photo") -->
+  <path d="M40 190 L100 110 L140 160 L170 125 L216 190 Z" fill="#ffffff" fill-opacity="0.9"/>
+  <circle cx="176" cy="78" r="20" fill="#ffd54f"/>
+  <!-- brush stroke being erased -->
+  <path d="M52 78 C 80 58, 104 98, 132 74" stroke="#ffffff" stroke-opacity="0.45" stroke-width="18" stroke-linecap="round" fill="none"/>
+  <!-- sparkle -->
+  <path d="M132 42 l7 17 17 7 -17 7 -7 17 -7 -17 -17 -7 17 -7z" fill="#ffffff"/>
+</svg>

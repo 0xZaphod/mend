@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Mend
+GenericName=Object Remover
+Comment=Remove unwanted objects from photos with AI inpainting
+Exec=mend %f
+Icon=mend
+Terminal=false
+Categories=Graphics;Photography;RasterGraphics;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;image/tiff;
+Keywords=inpaint;erase;remove;retouch;photo;ai;
+StartupWMClass=mend

@@ -1,0 +1,57 @@
+[package]
+name = "mend"
+version = "0.1.0"
+edition = "2024"
+description = "Remove unwanted objects from photos with AI inpainting (LaMa, MI-GAN) on any GPU or CPU"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+dirs = "7.0.0"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "persistence", "clipboard"] }
+image = "0.25.10"
+# ONNX Runtime with the WebGPU execution provider (Dawn → Vulkan / D3D12 / Metal),
+# so one build drives AMD, NVIDIA, Intel and Apple GPUs; the CPU provider is always there.
+ort = { version = "=2.0.0-rc.15", features = ["webgpu"] }
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.3"
+ureq = "3.6.0"
+
+# pyke only ships the macOS WebGPU build together with CoreML.
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "=2.0.0-rc.15", features = ["webgpu", "coreml"] }
+
+[features]
+# Scripted UI self-test, see app.rs `selftest`.
+selftest = []
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# `cargo packager --release --formats deb|dmg|nsis` → .deb, .dmg, setup .exe.
+# The AppImage is built by scripts/build-appimage.sh.
+[package.metadata.packager]
+product-name = "Mend"
+identifier = "app.mend.desktop"
+category = "GraphicsAndDesign"
+description = "Remove unwanted objects from photos with AI inpainting"
+icons = ["assets/icon-32.png", "assets/icon-64.png", "assets/icon-128.png", "assets/icon-256.png", "assets/icon-512.png"]
+before-packaging-command = "cargo build --release"
+out-dir = "dist"
+binaries = [{ path = "mend", main = true }]
+# Windows: Dawn and its shader compiler must sit next to mend.exe (no-op elsewhere).
+resources = [{ src = "target/release/*.dll", target = "." }]
+
+[package.metadata.packager.deb]
+files = { "target/release/libwebgpu_dawn.so" = "usr/lib/mend/libwebgpu_dawn.so" }
+
+[package.metadata.packager.macos]
+frameworks = ["target/release/libwebgpu_dawn.dylib"]
+minimum-system-version = "13.0"
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"

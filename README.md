@@ -1,0 +1,22 @@
+# Mend
+
+Remove unwanted objects from photos: paint over them and an inpainting model fills in the background. A native Rust desktop app in the spirit of IOPaint's erase tool.
+
+- **Models:** LaMa (best quality) and MI-GAN (fast). Downloaded on first use to `~/.local/share/mend/models` (or `MEND_MODELS_DIR`).
+- **Hardware:** ONNX Runtime with the WebGPU provider: Vulkan on Linux, D3D12 on Windows, Metal on macOS. Works on AMD, NVIDIA, Intel and Apple GPUs with no CUDA/ROCm install; falls back to CPU.
+
+## Use
+
+Open or drop an image, paint over what should go, release the mouse. Scroll zooms, right/middle-drag or Space+drag pans, hold `C` to compare with the original, `[` `]` change the brush, `Ctrl+Z` undoes.
+
+Headless: `mend inpaint photo.jpg mask.png out.png [--model lama|migan] [--device auto|gpu|cpu]`
+
+## Build
+
+```sh
+cargo run --release
+./scripts/build-appimage.sh                # dist/Mend-<ver>-x86_64.AppImage
+cargo packager --release --formats deb     # or dmg (macOS), nsis (Windows)
+```
+
+`.github/workflows/release.yml` builds all three platforms; tagging `v*` attaches them to a release. The Linux build needs glibc ≥ 2.38 (Ubuntu 24.04+); macOS builds are Apple Silicon only.

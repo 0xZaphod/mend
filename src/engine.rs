@@ -1,0 +1,368 @@
+//! Inference engine: ONNX Runtime sessions on WebGPU (Vulkan / D3D12 / Metal, so any
+//! AMD, NVIDIA, Intel or Apple GPU) with automatic CPU fallback, plus the crop /
+//! resize / blend strategy that lets 512px models work on arbitrarily large photos.
+
+use crate::models::{self, ModelId};
+use anyhow::{Context, Result, anyhow, bail};
+use image::{GrayImage, Luma, RgbaImage, imageops};
+use ort::{
+    environment::Environment,
+    ep,
+    session::{Session, builder::GraphOptimizationLevel},
+    value::Tensor,
+};
+use std::collections::HashMap;
+
+/// Edge length every supported model is run at.
+const MODEL_SIZE: u32 = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Device {
+    /// GPU when available, otherwise CPU.
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+impl Device {
+    pub fn label(self) -> &'static str {
+        match self {
+            Device::Auto => "Auto",
+            Device::Gpu => "GPU",
+            Device::Cpu => "CPU",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Some(Device::Auto),
+            "gpu" => Some(Device::Gpu),
+            "cpu" => Some(Device::Cpu),
+            _ => None,
+        }
+    }
+}
+
+/// The backend a session actually ended up on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Gpu,
+    Cpu,
+}
+
+impl Backend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Backend::Gpu => gpu_api_label(),
+            Backend::Cpu => "CPU",
+        }
+    }
+}
+
+fn gpu_api_label() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "GPU (WebGPU · D3D12)"
+    } else if cfg!(target_os = "macos") {
+        "GPU (WebGPU · Metal)"
+    } else {
+        "GPU (WebGPU · Vulkan)"
+    }
+}
+
+pub struct Engine {
+    env: Environment,
+    device: Device,
+    sessions: HashMap<ModelId, (Session, Backend)>,
+}
+
+impl Engine {
+    pub fn new(device: Device) -> Result<Self> {
+        let env = ort::init()
+            .with_name("mend")
+            .build()
+            .map_err(|e| anyhow!("initialising ONNX Runtime: {e}"))?;
+        Ok(Self { env, device, sessions: HashMap::new() })
+    }
+
+    pub fn set_device(&mut self, device: Device) {
+        if device != self.device {
+            self.device = device;
+            self.sessions.clear();
+        }
+    }
+
+    /// Loads (or returns the cached) session for `id`, returning the backend in use.
+    pub fn load(&mut self, id: ModelId) -> Result<Backend> {
+        if let Some((_, b)) = self.sessions.get(&id) {
+            return Ok(*b);
+        }
+        let path = models::model_path(id);
+        if !models::is_downloaded(id) {
+            bail!("{} is not downloaded yet", id.info().name);
+        }
+        let try_gpu = matches!(self.device, Device::Auto | Device::Gpu);
+        let mut last_err = None;
+        if try_gpu {
+            match self.build(&path, true) {
+                Ok(s) => {
+                    self.sessions.insert(id, (s, Backend::Gpu));
+                    return Ok(Backend::Gpu);
+                }
+                Err(e) if self.device == Device::Auto => {
+                    eprintln!("mend: GPU unavailable, falling back to CPU: {e:#}");
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e.context("GPU (WebGPU) initialisation failed")),
+            }
+        }
+        let s = self.build(&path, false).map_err(|e| match last_err {
+            Some(g) => e.context(format!("GPU also failed: {g:#}")),
+            None => e,
+        })?;
+        self.sessions.insert(id, (s, Backend::Cpu));
+        Ok(Backend::Cpu)
+    }
+
+    fn build(&self, path: &std::path::Path, gpu: bool) -> Result<Session> {
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let mut b = Session::builder(&self.env)?
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_intra_threads(threads)
+            .map_err(|e| anyhow!("{e}"))?;
+        if gpu {
+            b = b
+                .with_execution_providers([ep::WebGPU::default().build().error_on_failure()])
+                .map_err(|e| anyhow!("{e}"))?;
+        }
+        b.commit_from_file(path).with_context(|| format!("loading {}", path.display()))
+    }
+
+    /// Inpaints every masked region of `image`. `mask` is image-sized; >127 means "remove".
+    /// Pixels outside the (feathered) mask are returned untouched.
+    pub fn inpaint(&mut self, image: &RgbaImage, mask: &GrayImage, id: ModelId) -> Result<(RgbaImage, Backend)> {
+        let backend = self.load(id)?;
+        let regions = mask_regions(mask);
+        if regions.is_empty() {
+            bail!("nothing is masked");
+        }
+        let mut out = image.clone();
+        let (session, _) = self.sessions.get_mut(&id).expect("loaded above");
+        for r in regions {
+            let crop = crop_for(r, image.width(), image.height());
+            let src = imageops::crop_imm(&out, crop.x, crop.y, crop.w, crop.h).to_image();
+            let m = imageops::crop_imm(mask, crop.x, crop.y, crop.w, crop.h).to_image();
+            let filled = run_model(session, id, &src, &m)?;
+            blend(&mut out, &filled, &m, crop);
+        }
+        Ok((out, backend))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl Rect {
+    fn x1(&self) -> u32 {
+        self.x + self.w
+    }
+    fn y1(&self) -> u32 {
+        self.y + self.h
+    }
+    fn overlaps(&self, o: &Rect) -> bool {
+        self.x < o.x1() && o.x < self.x1() && self.y < o.y1() && o.y < self.y1()
+    }
+    fn union(&self, o: &Rect) -> Rect {
+        let x = self.x.min(o.x);
+        let y = self.y.min(o.y);
+        Rect { x, y, w: self.x1().max(o.x1()) - x, h: self.y1().max(o.y1()) - y }
+    }
+}
+
+/// Bounding boxes of separate masked areas (on an 8px grid), merged when their
+/// context windows would overlap. Processing them separately keeps small fixes at
+/// full resolution even when strokes are far apart on a large photo.
+fn mask_regions(mask: &GrayImage) -> Vec<Rect> {
+    const CELL: u32 = 8;
+    let (w, h) = mask.dimensions();
+    let (gw, gh) = (w.div_ceil(CELL), h.div_ceil(CELL));
+    let mut grid = vec![false; (gw * gh) as usize];
+    for (x, y, p) in mask.enumerate_pixels() {
+        if p.0[0] > 127 {
+            grid[((y / CELL) * gw + x / CELL) as usize] = true;
+        }
+    }
+    let mut seen = vec![false; grid.len()];
+    let mut boxes = Vec::new();
+    for start in 0..grid.len() {
+        if !grid[start] || seen[start] {
+            continue;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(i) = stack.pop() {
+            let (cx, cy) = (i as u32 % gw, i as u32 / gw);
+            x0 = x0.min(cx);
+            y0 = y0.min(cy);
+            x1 = x1.max(cx);
+            y1 = y1.max(cy);
+            for (dx, dy) in [(-1i32, -1i32), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let (nx, ny) = (cx as i32 + dx, cy as i32 + dy);
+                if nx < 0 || ny < 0 || nx >= gw as i32 || ny >= gh as i32 {
+                    continue;
+                }
+                let j = (ny as u32 * gw + nx as u32) as usize;
+                if grid[j] && !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        let x = x0 * CELL;
+        let y = y0 * CELL;
+        boxes.push(Rect { x, y, w: ((x1 + 1) * CELL).min(w) - x, h: ((y1 + 1) * CELL).min(h) - y });
+    }
+    // Merge boxes whose crop windows overlap, until stable.
+    loop {
+        let mut merged = false;
+        'outer: for i in 0..boxes.len() {
+            for j in i + 1..boxes.len() {
+                if crop_for(boxes[i], w, h).overlaps(&crop_for(boxes[j], w, h)) {
+                    boxes[i] = boxes[i].union(&boxes[j]);
+                    boxes.swap_remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !merged {
+            return boxes;
+        }
+    }
+}
+
+/// The context window around a masked box: the box plus a margin of half its size,
+/// at least the model size (so small fixes run at native resolution), clamped to the image.
+fn crop_for(r: Rect, img_w: u32, img_h: u32) -> Rect {
+    let extent = r.w.max(r.h);
+    let side = (extent + 2 * (extent / 2).max(32)).max(MODEL_SIZE);
+    let (cw, ch) = (side.min(img_w), side.min(img_h));
+    let cx = r.x + r.w / 2;
+    let cy = r.y + r.h / 2;
+    let x = cx.saturating_sub(cw / 2).min(img_w - cw);
+    let y = cy.saturating_sub(ch / 2).min(img_h - ch);
+    Rect { x, y, w: cw, h: ch }
+}
+
+/// Runs the model on one crop: letterboxes it into a 512² canvas (edge-replicated
+/// padding, unmasked), and returns the result at the crop's original size.
+fn run_model(session: &mut Session, id: ModelId, src: &RgbaImage, mask: &GrayImage) -> Result<RgbaImage> {
+    let (cw, ch) = src.dimensions();
+    let n = MODEL_SIZE;
+    let scale = n as f32 / cw.max(ch) as f32;
+    let rw = ((cw as f32 * scale).round() as u32).clamp(1, n);
+    let rh = ((ch as f32 * scale).round() as u32).clamp(1, n);
+    let src_r = if (rw, rh) == (cw, ch) { src.clone() } else { imageops::resize(src, rw, rh, imageops::FilterType::Lanczos3) };
+    let mask_r = if (rw, rh) == (cw, ch) {
+        mask.clone()
+    } else {
+        imageops::resize(mask, rw, rh, imageops::FilterType::Triangle)
+    };
+
+    let plane = (n * n) as usize;
+    let mut rgb = vec![0u8; 3 * plane];
+    let mut hole = vec![false; plane];
+    for y in 0..n {
+        for x in 0..n {
+            let i = (y * n + x) as usize;
+            let p = src_r.get_pixel(x.min(rw - 1), y.min(rh - 1)).0;
+            rgb[i] = p[0];
+            rgb[plane + i] = p[1];
+            rgb[2 * plane + i] = p[2];
+            hole[i] = x < rw && y < rh && mask_r.get_pixel(x, y).0[0] > 127;
+        }
+    }
+
+    let shape = [1usize, 3, n as usize, n as usize];
+    let mshape = [1usize, 1, n as usize, n as usize];
+    let out_rgb: Vec<u8> = match id {
+        ModelId::Lama => {
+            // LaMa: image 0..1 float, mask 1 = hole; output 0..255 float.
+            let img: Vec<f32> = rgb.iter().map(|&v| v as f32 / 255.0).collect();
+            let m: Vec<f32> = hole.iter().map(|&h| if h { 1.0 } else { 0.0 }).collect();
+            let outs = session.run(ort::inputs![Tensor::from_array((shape, img))?, Tensor::from_array((mshape, m))?])?;
+            let (_, d) = outs[0].try_extract_tensor::<f32>()?;
+            d.iter().map(|&v| v.clamp(0.0, 255.0).round() as u8).collect()
+        }
+        ModelId::Migan => {
+            // MI-GAN pipeline: uint8 image, uint8 mask with 255 = keep, 0 = hole; uint8 output.
+            let m: Vec<u8> = hole.iter().map(|&h| if h { 0 } else { 255 }).collect();
+            let outs = session.run(ort::inputs![Tensor::from_array((shape, rgb))?, Tensor::from_array((mshape, m))?])?;
+            let (_, d) = outs[0].try_extract_tensor::<u8>()?;
+            d.to_vec()
+        }
+    };
+    if out_rgb.len() != 3 * plane {
+        bail!("unexpected model output size {}", out_rgb.len());
+    }
+
+    let mut res = RgbaImage::new(rw, rh);
+    for (x, y, p) in res.enumerate_pixels_mut() {
+        let i = (y * n + x) as usize;
+        *p = image::Rgba([out_rgb[i], out_rgb[plane + i], out_rgb[2 * plane + i], 255]);
+    }
+    Ok(if (rw, rh) == (cw, ch) { res } else { imageops::resize(&res, cw, ch, imageops::FilterType::Lanczos3) })
+}
+
+/// Copies `filled` into `out` inside the mask, with a slightly grown and feathered
+/// edge so the patch blends without a seam. Alpha of the original is preserved.
+fn blend(out: &mut RgbaImage, filled: &RgbaImage, mask: &GrayImage, at: Rect) {
+    let grow = 3.0f32;
+    let mut alpha = GrayImage::from_fn(mask.width(), mask.height(), |x, y| Luma([if mask.get_pixel(x, y).0[0] > 127 { 255 } else { 0 }]));
+    alpha = imageops::blur(&alpha, grow);
+    for (x, y, a) in alpha.enumerate_pixels() {
+        // Re-saturate the blurred mask: full strength inside, soft ramp just outside.
+        let t = ((a.0[0] as f32 / 255.0) * 2.5).min(1.0);
+        if t <= 0.0 {
+            continue;
+        }
+        let f = filled.get_pixel(x, y).0;
+        let o = out.get_pixel_mut(at.x + x, at.y + y);
+        for c in 0..3 {
+            o.0[c] = (o.0[c] as f32 * (1.0 - t) + f[c] as f32 * t).round() as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_is_clamped_and_covers_box() {
+        let r = Rect { x: 990, y: 5, w: 10, h: 10 };
+        let c = crop_for(r, 1000, 300);
+        assert_eq!((c.w, c.h), (512, 300));
+        assert!(c.x <= r.x && c.x1() >= r.x1() && c.x1() <= 1000);
+    }
+
+    #[test]
+    fn far_apart_strokes_are_separate_regions() {
+        let mut m = GrayImage::new(4000, 3000);
+        for (x, y) in [(100, 100), (3800, 2800)] {
+            for dy in 0..20 {
+                for dx in 0..20 {
+                    m.put_pixel(x + dx, y + dy, Luma([255]));
+                }
+            }
+        }
+        assert_eq!(mask_regions(&m).len(), 2);
+        m.put_pixel(300, 120, Luma([255]));
+        assert_eq!(mask_regions(&m).len(), 2, "nearby stroke merges into first region");
+    }
+}
