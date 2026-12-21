@@ -18,6 +18,7 @@ rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11.3"
 ureq = "3.6.0"
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 
 # pyke only ships the macOS WebGPU build together with CoreML.
 [target.'cfg(target_os = "macos")'.dependencies]

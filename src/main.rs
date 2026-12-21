@@ -5,18 +5,25 @@ mod engine;
 mod models;
 
 use anyhow::{Context, Result, bail};
-use engine::{Device, Engine};
+use engine::{Device, Engine, SamPoint};
+use image::{GrayImage, Luma, RgbaImage};
 use models::ModelId;
+use std::path::Path;
 
 const USAGE: &str = "\
 Mend: AI object removal / inpainting
 
 USAGE:
-  mend [IMAGE]                                  open the editor
-  mend inpaint IMAGE MASK OUTPUT [--model lama|migan] [--device auto|gpu|cpu]
-  mend download [lama|migan]                     fetch models ahead of time
+  mend [IMAGE]                                     open the editor
+  mend inpaint IMAGE MASK OUTPUT [--model lama|migan]
+  mend segment IMAGE OUT_MASK.png X,Y [-X,Y ...]   select the object at X,Y (-X,Y excludes)
+  mend remove-bg IMAGE OUTPUT.png [--mask OUT_MASK.png]
+  mend upscale IMAGE OUTPUT [--scale 2|4] [--model fast|quality]
+  mend download [lama|migan|sam|birefnet|fast|quality]
 
-MASK is an image of the same size; white (or opaque) pixels are removed.";
+All commands take --device auto|gpu|cpu. MASK is an image of the same size; white
+(or opaque) pixels are removed. Written masks are 8-bit greyscale PNGs, usable as a
+darktable external raster mask.";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,6 +33,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("inpaint") => cli_inpaint(&args[1..]),
+        Some("segment") => cli_segment(&args[1..]),
+        Some("remove-bg") => cli_remove_bg(&args[1..]),
+        Some("upscale") => cli_upscale(&args[1..]),
         Some("download") => cli_download(&args[1..]),
         _ => app::run(args.first().map(Into::into)),
     }
@@ -35,41 +45,109 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
-fn cli_inpaint(args: &[String]) -> Result<()> {
-    let pos: Vec<&String> = args
-        .iter()
+/// Positional arguments: everything that isn't a `--flag` or a flag's value.
+fn positional(args: &[String]) -> Vec<&String> {
+    args.iter()
         .enumerate()
         .filter(|(i, a)| !a.starts_with("--") && (*i == 0 || !args[i - 1].starts_with("--")))
         .map(|(_, a)| a)
-        .collect();
-    let [input, mask, output] = pos[..] else { bail!("{USAGE}") };
-    let model = flag(args, "--model").map_or(Some(ModelId::Lama), ModelId::from_name).context("unknown --model")?;
-    let device = flag(args, "--device").map_or(Some(Device::Auto), Device::from_name).context("unknown --device")?;
+        .collect()
+}
 
+fn engine_for(args: &[String], model: ModelId) -> Result<Engine> {
+    let device = flag(args, "--device").map_or(Some(Device::Auto), Device::from_name).context("unknown --device")?;
     if !models::is_downloaded(model) {
         cli_download_one(model)?;
     }
-    let img = image::open(input).with_context(|| format!("opening {input}"))?.to_rgba8();
+    let mut engine = Engine::new(device)?;
+    let t = std::time::Instant::now();
+    let backend = engine.load(model)?;
+    eprintln!("loaded {} on {} in {:.1?}", model.info().name, backend.label(), t.elapsed());
+    Ok(engine)
+}
+
+fn open_rgba(path: &str) -> Result<RgbaImage> {
+    Ok(image::open(path).with_context(|| format!("opening {path}"))?.to_rgba8())
+}
+
+fn save_mask(mask: &GrayImage, path: &str) -> Result<()> {
+    mask.save_with_format(path, image::ImageFormat::Png).with_context(|| format!("writing {path}"))
+}
+
+fn cli_segment(args: &[String]) -> Result<()> {
+    let pos = positional(args);
+    let [input, output, pts @ ..] = &pos[..] else { bail!("{USAGE}") };
+    let points = pts
+        .iter()
+        .map(|p| {
+            let (include, xy) = match p.strip_prefix('-') {
+                Some(rest) => (false, rest),
+                None => (true, p.trim_start_matches('+')),
+            };
+            let (x, y) = xy.split_once(',').with_context(|| format!("bad point {p}, expected X,Y"))?;
+            Ok(SamPoint { x: x.parse()?, y: y.parse()?, include })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if points.is_empty() {
+        bail!("give at least one X,Y point");
+    }
+    let img = open_rgba(input)?;
+    let mut engine = engine_for(args, ModelId::Sam)?;
+    let t = std::time::Instant::now();
+    engine.sam_embed(&img, 0)?;
+    let e = t.elapsed();
+    let t = std::time::Instant::now();
+    let mask = engine.sam_mask(0, &points)?;
+    eprintln!("encoded in {e:.1?}, decoded in {:.1?}", t.elapsed());
+    save_mask(&mask, output)
+}
+
+fn cli_remove_bg(args: &[String]) -> Result<()> {
+    let [input, output] = positional(args)[..] else { bail!("{USAGE}") };
+    let img = open_rgba(input)?;
+    let mut engine = engine_for(args, ModelId::BiRefNet)?;
+    let t = std::time::Instant::now();
+    let (matte, _) = engine.matte(&img)?;
+    eprintln!("matted in {:.1?}", t.elapsed());
+    if let Some(m) = flag(args, "--mask") {
+        save_mask(&matte, m)?;
+    }
+    let out = app::apply_matte(&img, &matte);
+    app::save_image(&out, Path::new(output), &app::ExportOptions::default())
+}
+
+fn cli_upscale(args: &[String]) -> Result<()> {
+    let [input, output] = positional(args)[..] else { bail!("{USAGE}") };
+    let model = flag(args, "--model").map_or(Some(ModelId::EsrganFast), ModelId::from_name).context("unknown --model")?;
+    let factor: u32 = flag(args, "--scale").unwrap_or("4").parse().ok().filter(|f| [2, 4].contains(f)).context("--scale must be 2 or 4")?;
+    let img = open_rgba(input)?;
+    let mut engine = engine_for(args, model)?;
+    let t = std::time::Instant::now();
+    let (out, _) = engine.upscale(&img, model, factor, |_| {})?;
+    eprintln!("upscaled to {}x{} in {:.1?}", out.width(), out.height(), t.elapsed());
+    app::save_image(&out, Path::new(output), &app::ExportOptions::default())
+}
+
+fn cli_inpaint(args: &[String]) -> Result<()> {
+    let [input, mask, output] = positional(args)[..] else { bail!("{USAGE}") };
+    let model = flag(args, "--model").map_or(Some(ModelId::Lama), ModelId::from_name).context("unknown --model")?;
+    let img = open_rgba(input)?;
     let m = image::open(mask).with_context(|| format!("opening {mask}"))?;
     let m = if m.color().has_alpha() {
         // Painted-on-transparent masks: use alpha.
         let a = m.to_rgba8();
-        image::GrayImage::from_fn(a.width(), a.height(), |x, y| image::Luma([a.get_pixel(x, y).0[3]]))
+        GrayImage::from_fn(a.width(), a.height(), |x, y| Luma([a.get_pixel(x, y).0[3]]))
     } else {
         m.to_luma8()
     };
     if m.dimensions() != img.dimensions() {
         bail!("mask is {:?} but image is {:?}", m.dimensions(), img.dimensions());
     }
-    let mut engine = Engine::new(device)?;
-    let t = std::time::Instant::now();
-    let backend = engine.load(model)?;
-    eprintln!("loaded {} on {} in {:.1?}", model.info().name, backend.label(), t.elapsed());
+    let mut engine = engine_for(args, model)?;
     let t = std::time::Instant::now();
     let (out, _) = engine.inpaint(&img, &m, model)?;
     eprintln!("inpainted in {:.1?}", t.elapsed());
-    app::save_image(&out, std::path::Path::new(output), &app::ExportOptions::default())?;
-    Ok(())
+    app::save_image(&out, Path::new(output), &app::ExportOptions::default())
 }
 
 fn cli_download(args: &[String]) -> Result<()> {

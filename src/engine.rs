@@ -71,7 +71,33 @@ fn gpu_api_label() -> &'static str {
 pub struct Engine {
     env: Environment,
     device: Device,
-    sessions: HashMap<ModelId, (Session, Backend)>,
+    /// Loaded graphs of each model (e.g. SAM's encoder and decoder) and their backend.
+    sessions: HashMap<ModelId, (Vec<Session>, Backend)>,
+    sam: Option<SamCache>,
+}
+
+/// SAM image embeddings for one image version (`generation`), so clicks only run the decoder.
+struct SamCache {
+    generation: u64,
+    size: (u32, u32),
+    embeddings: Vec<(Vec<usize>, Vec<f32>)>,
+}
+
+/// A SAM prompt point in image pixels; `include` false marks an area to exclude.
+#[derive(Clone, Copy, Debug)]
+pub struct SamPoint {
+    pub x: f32,
+    pub y: f32,
+    pub include: bool,
+}
+
+/// Nodes that exceed WebGPU's per-shader storage-buffer limit and must run on CPU.
+fn force_cpu_nodes(id: ModelId) -> Option<String> {
+    match id {
+        // BiRefNet's decoder splits tensors into more outputs than WebGPU allows.
+        ModelId::BiRefNet => Some(std::iter::once("/decoder/Split".to_string()).chain((1..=49).map(|i| format!("/decoder/Split_{i}"))).collect::<Vec<_>>().join("\n")),
+        _ => None,
+    }
 }
 
 impl Engine {
@@ -80,41 +106,41 @@ impl Engine {
             .with_name("mend")
             .build()
             .map_err(|e| anyhow!("initialising ONNX Runtime: {e}"))?;
-        Ok(Self { env, device, sessions: HashMap::new() })
+        Ok(Self { env, device, sessions: HashMap::new(), sam: None })
     }
 
     pub fn set_device(&mut self, device: Device) {
         if device != self.device {
             self.device = device;
             self.sessions.clear();
+            self.sam = None;
         }
     }
 
-    /// Loads (or returns the cached) session for `id`, returning the backend in use.
+    /// Loads (or returns the cached) sessions for `id`, returning the backend in use.
     pub fn load(&mut self, id: ModelId) -> Result<Backend> {
         if let Some((_, b)) = self.sessions.get(&id) {
             return Ok(*b);
         }
-        let path = models::model_path(id);
         if !models::is_downloaded(id) {
             bail!("{} is not downloaded yet", id.info().name);
         }
         let try_gpu = matches!(self.device, Device::Auto | Device::Gpu);
         let mut last_err = None;
         if try_gpu {
-            match self.build(&path, true) {
+            match self.build_all(id, true) {
                 Ok(s) => {
                     self.sessions.insert(id, (s, Backend::Gpu));
                     return Ok(Backend::Gpu);
                 }
                 Err(e) if self.device == Device::Auto => {
-                    eprintln!("mend: GPU unavailable, falling back to CPU: {e:#}");
+                    eprintln!("mend: GPU unavailable for {}, falling back to CPU: {e:#}", id.info().name);
                     last_err = Some(e);
                 }
                 Err(e) => return Err(e.context("GPU (WebGPU) initialisation failed")),
             }
         }
-        let s = self.build(&path, false).map_err(|e| match last_err {
+        let s = self.build_all(id, false).map_err(|e| match last_err {
             Some(g) => e.context(format!("GPU also failed: {g:#}")),
             None => e,
         })?;
@@ -122,7 +148,11 @@ impl Engine {
         Ok(Backend::Cpu)
     }
 
-    fn build(&self, path: &std::path::Path, gpu: bool) -> Result<Session> {
+    fn build_all(&self, id: ModelId, gpu: bool) -> Result<Vec<Session>> {
+        (0..id.info().graphs.len()).map(|i| self.build(&models::graph_path(id, i), gpu, force_cpu_nodes(id))).collect()
+    }
+
+    fn build(&self, path: &std::path::Path, gpu: bool, force_cpu: Option<String>) -> Result<Session> {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let mut b = Session::builder(&self.env)?
             .with_optimization_level(GraphOptimizationLevel::Level3)
@@ -130,9 +160,11 @@ impl Engine {
             .with_intra_threads(threads)
             .map_err(|e| anyhow!("{e}"))?;
         if gpu {
-            b = b
-                .with_execution_providers([ep::WebGPU::default().build().error_on_failure()])
-                .map_err(|e| anyhow!("{e}"))?;
+            let mut w = ep::WebGPU::default();
+            if let Some(nodes) = force_cpu {
+                w = w.with_force_cpu_node_names(nodes);
+            }
+            b = b.with_execution_providers([w.build().error_on_failure()]).map_err(|e| anyhow!("{e}"))?;
         }
         b.commit_from_file(path).with_context(|| format!("loading {}", path.display()))
     }
@@ -140,22 +172,185 @@ impl Engine {
     /// Inpaints every masked region of `image`. `mask` is image-sized; >127 means "remove".
     /// Pixels outside the (feathered) mask are returned untouched.
     pub fn inpaint(&mut self, image: &RgbaImage, mask: &GrayImage, id: ModelId) -> Result<(RgbaImage, Backend)> {
-        let backend = self.load(id)?;
         let regions = mask_regions(mask);
         if regions.is_empty() {
             bail!("nothing is masked");
         }
+        let backend = self.load(id)?;
+        let sessions = &mut self.sessions.get_mut(&id).expect("loaded").0;
         let mut out = image.clone();
-        let (session, _) = self.sessions.get_mut(&id).expect("loaded above");
         for r in regions {
             let crop = crop_for(r, image.width(), image.height());
             let src = imageops::crop_imm(&out, crop.x, crop.y, crop.w, crop.h).to_image();
             let m = imageops::crop_imm(mask, crop.x, crop.y, crop.w, crop.h).to_image();
-            let filled = run_model(session, id, &src, &m)?;
+            let filled = run_model(&mut sessions[0], id, &src, &m)?;
             blend(&mut out, &filled, &m, crop);
         }
         Ok((out, backend))
     }
+
+    // ------------------------------------------------------------ segmentation (SAM 2.1)
+
+    /// Runs the SAM image encoder unless embeddings for `generation` are cached.
+    pub fn sam_embed(&mut self, image: &RgbaImage, generation: u64) -> Result<Backend> {
+        let backend = self.load(ModelId::Sam)?;
+        let sessions = &mut self.sessions.get_mut(&ModelId::Sam).expect("loaded").0;
+        if self.sam.as_ref().is_some_and(|c| c.generation == generation) {
+            return Ok(backend);
+        }
+        let n = SAM_SIZE as usize;
+        let px = normalized_nchw(image, SAM_SIZE, SAM_SIZE, IMAGENET_MEAN, IMAGENET_STD);
+        let outs = sessions[0].run(ort::inputs![Tensor::from_array(([1usize, 3, n, n], px))?])?;
+        let mut embeddings = Vec::new();
+        for i in 0..3 {
+            let (shape, data) = outs[format!("image_embeddings.{i}").as_str()].try_extract_tensor::<f32>()?;
+            embeddings.push((shape.iter().map(|&d| d as usize).collect(), data.to_vec()));
+        }
+        self.sam = Some(SamCache { generation, size: image.dimensions(), embeddings });
+        Ok(backend)
+    }
+
+    /// Mask (255 = selected) for the clicked points, at image size. Needs `sam_embed` first.
+    pub fn sam_mask(&mut self, generation: u64, points: &[SamPoint]) -> Result<GrayImage> {
+        if points.is_empty() {
+            bail!("no points");
+        }
+        let _backend = self.load(ModelId::Sam)?;
+        let sessions = &mut self.sessions.get_mut(&ModelId::Sam).expect("loaded").0;
+        let cache = self.sam.as_ref().filter(|c| c.generation == generation).context("image changed; select again")?;
+        let (w, h) = cache.size;
+        let (sx, sy) = (SAM_SIZE as f32 / w as f32, SAM_SIZE as f32 / h as f32);
+        let coords: Vec<f32> = points.iter().flat_map(|p| [p.x * sx, p.y * sy]).collect();
+        let labels: Vec<i64> = points.iter().map(|p| p.include as i64).collect();
+        let k = points.len();
+        let emb = |i: usize| Tensor::from_array((cache.embeddings[i].0.clone(), cache.embeddings[i].1.clone()));
+        let outs = sessions[1].run(ort::inputs![
+            "input_points" => Tensor::from_array(([1usize, 1, k, 2], coords))?,
+            "input_labels" => Tensor::from_array(([1usize, 1, k], labels))?,
+            "input_boxes" => Tensor::from_array(([1usize, 0, 4], Vec::<f32>::new()))?,
+            "image_embeddings.0" => emb(0)?,
+            "image_embeddings.1" => emb(1)?,
+            "image_embeddings.2" => emb(2)?,
+        ])?;
+        let (_, iou) = outs["iou_scores"].try_extract_tensor::<f32>()?;
+        let (mshape, masks) = outs["pred_masks"].try_extract_tensor::<f32>()?;
+        // pred_masks: [1, 1, 3, mh, mw] logits; take the candidate SAM scores best.
+        let (mh, mw) = (mshape[3] as usize, mshape[4] as usize);
+        let best = (0..iou.len()).max_by(|&a, &b| iou[a].total_cmp(&iou[b])).unwrap_or(0);
+        let logits = &masks[best * mh * mw..(best + 1) * mh * mw];
+        // Upsample logits bilinearly to image size, then threshold at 0.
+        let lo = image::ImageBuffer::<Luma<f32>, Vec<f32>>::from_raw(mw as u32, mh as u32, logits.to_vec()).context("mask shape")?;
+        let up = imageops::resize(&lo, w, h, imageops::FilterType::Triangle);
+        Ok(GrayImage::from_fn(w, h, |x, y| Luma([if up.get_pixel(x, y).0[0] > 0.0 { 255 } else { 0 }])))
+    }
+
+    // ------------------------------------------------------------ background removal
+
+    /// Foreground matte (255 = subject) at image size.
+    pub fn matte(&mut self, image: &RgbaImage) -> Result<(GrayImage, Backend)> {
+        let backend = self.load(ModelId::BiRefNet)?;
+        let sessions = &mut self.sessions.get_mut(&ModelId::BiRefNet).expect("loaded").0;
+        let n = MATTE_SIZE as usize;
+        let px = normalized_nchw(image, MATTE_SIZE, MATTE_SIZE, IMAGENET_MEAN, IMAGENET_STD);
+        let outs = sessions[0].run(ort::inputs![Tensor::from_array(([1usize, 3, n, n], px))?])?;
+        let (_, d) = outs[0].try_extract_tensor::<f32>()?;
+        // The export returns logits; squash to 0..1.
+        let small = image::ImageBuffer::<Luma<f32>, Vec<f32>>::from_raw(MATTE_SIZE, MATTE_SIZE, d.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect())
+            .context("matte shape")?;
+        let (w, h) = image.dimensions();
+        let up = imageops::resize(&small, w, h, imageops::FilterType::CatmullRom);
+        Ok((GrayImage::from_fn(w, h, |x, y| Luma([(up.get_pixel(x, y).0[0].clamp(0.0, 1.0) * 255.0).round() as u8])), backend))
+    }
+
+    // ------------------------------------------------------------ upscaling
+
+    /// Upscales by `factor` (2 or 4; the model is 4×, 2× is downsampled from it) in
+    /// overlapping tiles. `progress` gets 0..1.
+    pub fn upscale(&mut self, image: &RgbaImage, id: ModelId, factor: u32, mut progress: impl FnMut(f32)) -> Result<(RgbaImage, Backend)> {
+        let backend = self.load(id)?;
+        let sessions = &mut self.sessions.get_mut(&id).expect("loaded").0;
+        let session = &mut sessions[0];
+        let (w, h) = image.dimensions();
+        let t = UPSCALE_TILE;
+        let step = t - 2 * UPSCALE_PAD;
+        let (nx, ny) = (w.div_ceil(step), h.div_ceil(step));
+        let mut out = image::RgbImage::new(w * 4, h * 4);
+        let plane = (t * t) as usize;
+        for ty in 0..ny {
+            for tx in 0..nx {
+                // Tile origin in source pixels (may hang off the edge; edges are replicated).
+                let ox = (tx * step) as i64 - UPSCALE_PAD as i64;
+                let oy = (ty * step) as i64 - UPSCALE_PAD as i64;
+                let mut buf = vec![0f32; 3 * plane];
+                for y in 0..t {
+                    for x in 0..t {
+                        let sx = (ox + x as i64).clamp(0, w as i64 - 1) as u32;
+                        let sy = (oy + y as i64).clamp(0, h as i64 - 1) as u32;
+                        let p = image.get_pixel(sx, sy).0;
+                        let i = (y * t + x) as usize;
+                        for c in 0..3 {
+                            buf[c * plane + i] = p[c] as f32 / 255.0;
+                        }
+                    }
+                }
+                let outs = session.run(ort::inputs![Tensor::from_array(([1usize, 3, t as usize, t as usize], buf))?])?;
+                let (_, d) = outs[0].try_extract_tensor::<f32>()?;
+                let ot = (t * 4) as usize;
+                let oplane = ot * ot;
+                // Copy the tile's centre (without the padding) into place.
+                for y in UPSCALE_PAD * 4..(UPSCALE_PAD + step) * 4 {
+                    let gy = (oy * 4 + y as i64) as u32;
+                    if gy >= h * 4 {
+                        break;
+                    }
+                    for x in UPSCALE_PAD * 4..(UPSCALE_PAD + step) * 4 {
+                        let gx = (ox * 4 + x as i64) as u32;
+                        if gx >= w * 4 {
+                            break;
+                        }
+                        let i = y as usize * ot + x as usize;
+                        let px = std::array::from_fn(|c| (d[c * oplane + i].clamp(0.0, 1.0) * 255.0).round() as u8);
+                        out.put_pixel(gx, gy, image::Rgb(px));
+                    }
+                }
+                progress((ty * nx + tx + 1) as f32 / (nx * ny) as f32);
+            }
+        }
+        // Alpha isn't modelled: scale it conventionally.
+        let alpha_used = image.pixels().any(|p| p.0[3] < 255);
+        let (fw, fh) = (w * factor, h * factor);
+        let rgb = if factor == 4 { out } else { imageops::resize(&out, fw, fh, imageops::FilterType::Lanczos3) };
+        let alpha = alpha_used.then(|| {
+            let a = GrayImage::from_fn(w, h, |x, y| Luma([image.get_pixel(x, y).0[3]]));
+            imageops::resize(&a, fw, fh, imageops::FilterType::Lanczos3)
+        });
+        let res = RgbaImage::from_fn(fw, fh, |x, y| {
+            let p = rgb.get_pixel(x, y).0;
+            image::Rgba([p[0], p[1], p[2], alpha.as_ref().map_or(255, |a| a.get_pixel(x, y).0[0])])
+        });
+        Ok((res, backend))
+    }
+}
+
+const SAM_SIZE: u32 = 1024;
+const MATTE_SIZE: u32 = 1024;
+const UPSCALE_TILE: u32 = 128;
+const UPSCALE_PAD: u32 = 8;
+const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+
+/// Resizes to `w`×`h` (aspect not kept, as SAM/BiRefNet expect) and returns
+/// mean/std-normalised NCHW floats.
+fn normalized_nchw(image: &RgbaImage, w: u32, h: u32, mean: [f32; 3], std: [f32; 3]) -> Vec<f32> {
+    let r = imageops::resize(image, w, h, imageops::FilterType::Triangle);
+    let plane = (w * h) as usize;
+    let mut v = vec![0f32; 3 * plane];
+    for (i, p) in r.pixels().enumerate() {
+        for c in 0..3 {
+            v[c * plane + i] = (p.0[c] as f32 / 255.0 - mean[c]) / std[c];
+        }
+    }
+    v
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -306,6 +501,7 @@ fn run_model(session: &mut Session, id: ModelId, src: &RgbaImage, mask: &GrayIma
             let (_, d) = outs[0].try_extract_tensor::<u8>()?;
             d.to_vec()
         }
+        other => bail!("{} is not an inpainting model", other.info().name),
     };
     if out_rgb.len() != 3 * plane {
         bail!("unexpected model output size {}", out_rgb.len());

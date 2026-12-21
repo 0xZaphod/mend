@@ -1,7 +1,7 @@
 //! The editor window: open an image, paint over what should go, and the model fills it in.
 
-use crate::engine::{Backend, Device, Engine};
-use crate::models::{self, MODELS, ModelId};
+use crate::engine::{Backend, Device, Engine, SamPoint};
+use crate::models::{self, Kind, ModelId};
 use anyhow::Result;
 use eframe::egui::{
     self, Align2, Color32, ColorImage, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, TextureHandle,
@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 /// Largest texture side we upload; bigger photos are shown downscaled (editing stays full-res).
 const MAX_TEX: u32 = 8192;
 const MAX_UNDO: usize = 30;
+/// Rough memory budget for undo history.
+const MAX_UNDO_BYTES: usize = 1 << 30;
+/// Refuse upscales larger than this many output pixels.
+const MAX_UPSCALE_PIXELS: u64 = 200_000_000;
 /// Default brush overlay colour (unmultiplied RGBA).
 const DEFAULT_MASK_COLOR: [u8; 4] = [130, 70, 230, 150];
 
@@ -59,6 +63,8 @@ struct Settings {
     /// Brush overlay colour, unmultiplied RGBA (alpha = overlay opacity).
     mask_color: [u8; 4],
     export: ExportOptions,
+    upscaler: ModelId,
+    mask_export: MaskExportOptions,
 }
 
 impl Default for Settings {
@@ -71,6 +77,54 @@ impl Default for Settings {
             last_dir: None,
             mask_color: DEFAULT_MASK_COLOR,
             export: ExportOptions::default(),
+            upscaler: ModelId::EsrganFast,
+            mask_export: MaskExportOptions::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum MaskSource {
+    Subject,
+    Selection,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct MaskExportOptions {
+    source: MaskSource,
+    /// Clockwise rotation in degrees (0, 90, 180, 270).
+    rotate: u16,
+    invert: bool,
+}
+
+impl Default for MaskExportOptions {
+    fn default() -> Self {
+        Self { source: MaskSource::Subject, rotate: 0, invert: false }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tool {
+    Brush,
+    Select,
+}
+
+/// Something the user asked for that needs a model (and may wait for its download).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Select,
+    Cutout,
+    ExportMask,
+    Upscale(u32),
+}
+
+impl Action {
+    fn model(self, s: &Settings) -> ModelId {
+        match self {
+            Action::Select => ModelId::Sam,
+            Action::Cutout | Action::ExportMask => ModelId::BiRefNet,
+            Action::Upscale(_) => s.upscaler,
         }
     }
 }
@@ -144,13 +198,34 @@ impl Default for ExportOptions {
 enum Job {
     Load(ModelId, Device),
     Inpaint { image: RgbaImage, mask: GrayImage, model: ModelId, device: Device },
+    /// `image` is only sent when the worker hasn't embedded this `generation` yet.
+    Select { image: Option<RgbaImage>, generation: u64, points: Vec<SamPoint>, device: Device },
+    Matte { image: RgbaImage, generation: u64, purpose: MattePurpose, device: Device },
+    Upscale { image: RgbaImage, model: ModelId, factor: u32, device: Device },
 }
 
+/// What a background-removal matte is for once it arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MattePurpose {
+    /// Make the background transparent.
+    Cutout,
+    /// Write it out as a mask file (for darktable etc.).
+    ExportMask,
+}
+
+type JobResult<T> = Result<T, String>;
+
 enum Event {
-    Loaded(ModelId, Result<Backend, String>),
-    Inpainted(Result<(RgbaImage, Backend, Duration), String>),
+    Loaded(ModelId, JobResult<Backend>),
+    Inpainted(JobResult<(RgbaImage, Backend, Duration)>),
+    /// `None` mask: only the image was encoded (no points yet).
+    Selected { generation: u64, points: usize, result: JobResult<(Option<GrayImage>, Backend)> },
+    Matted { generation: u64, purpose: MattePurpose, result: JobResult<(GrayImage, Backend, Duration)> },
+    Upscaled(JobResult<(RgbaImage, Backend, Duration)>),
+    /// Progress of a long job, 0..1.
+    JobProgress(f32),
     Progress(ModelId, f32),
-    Downloaded(ModelId, Result<(), String>),
+    Downloaded(ModelId, JobResult<()>),
 }
 
 fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> Sender<Job> {
@@ -160,12 +235,41 @@ fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> Sender<Job> {
         .spawn(move || {
             let mut engine: Option<Engine> = None;
             for job in jrx {
+                let t = Instant::now();
                 let ev = match job {
                     Job::Load(m, d) => Event::Loaded(m, with_engine(&mut engine, d, |e| e.load(m))),
-                    Job::Inpaint { image, mask, model, device } => {
-                        let t = Instant::now();
-                        Event::Inpainted(with_engine(&mut engine, device, |e| {
-                            e.inpaint(&image, &mask, model).map(|(img, b)| (img, b, t.elapsed()))
+                    Job::Inpaint { image, mask, model, device } => Event::Inpainted(with_engine(&mut engine, device, |e| {
+                        e.inpaint(&image, &mask, model).map(|(img, b)| (img, b, t.elapsed()))
+                    })),
+                    Job::Select { image, generation, points, device } => Event::Selected {
+                        generation,
+                        points: points.len(),
+                        result: with_engine(&mut engine, device, |e| {
+                            let b = match &image {
+                                Some(img) => e.sam_embed(img, generation)?,
+                                None => e.load(ModelId::Sam)?,
+                            };
+                            let mask = if points.is_empty() { None } else { Some(e.sam_mask(generation, &points)?) };
+                            Ok((mask, b))
+                        }),
+                    },
+                    Job::Matte { image, generation, purpose, device } => Event::Matted {
+                        generation,
+                        purpose,
+                        result: with_engine(&mut engine, device, |e| e.matte(&image).map(|(m, b)| (m, b, t.elapsed()))),
+                    },
+                    Job::Upscale { image, model, factor, device } => {
+                        let (ptx, pctx) = (tx.clone(), ctx.clone());
+                        let mut last = Instant::now();
+                        Event::Upscaled(with_engine(&mut engine, device, |e| {
+                            e.upscale(&image, model, factor, |p| {
+                                if last.elapsed() > Duration::from_millis(100) {
+                                    last = Instant::now();
+                                    let _ = ptx.send(Event::JobProgress(p));
+                                    pctx.request_repaint();
+                                }
+                            })
+                            .map(|(img, b)| (img, b, t.elapsed()))
                         }))
                     }
                 };
@@ -177,7 +281,7 @@ fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> Sender<Job> {
     jtx
 }
 
-fn with_engine<T>(slot: &mut Option<Engine>, device: Device, f: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T, String> {
+fn with_engine<T>(slot: &mut Option<Engine>, device: Device, f: impl FnOnce(&mut Engine) -> Result<T>) -> JobResult<T> {
     if slot.is_none() {
         *slot = Some(Engine::new(device).map_err(|e| format!("{e:#}"))?);
     }
@@ -193,8 +297,16 @@ struct Doc {
     save_path: Option<PathBuf>,
     image: RgbaImage,
     original: RgbaImage,
+    /// Bumped whenever `image` changes; keys cached SAM embeddings and mattes.
+    generation: u64,
+    /// Painted brush mask (255 = remove).
     mask: GrayImage,
     mask_empty: bool,
+    /// Current click-selection (SAM) and the points that produced it.
+    selection: Option<GrayImage>,
+    points: Vec<SamPoint>,
+    /// Most recent background-removal matte and the generation it belongs to.
+    matte: Option<(u64, GrayImage)>,
     /// Display texture scale relative to image pixels (1.0 unless the image exceeds MAX_TEX).
     tex_scale: f32,
     tex: TextureHandle,
@@ -205,10 +317,14 @@ struct Doc {
     dirty: bool,
 }
 
+fn tex_scale_for(w: u32, h: u32) -> f32 {
+    (MAX_TEX as f32 / w.max(h) as f32).min(1.0)
+}
+
 impl Doc {
     fn new(ctx: &egui::Context, path: PathBuf, image: RgbaImage) -> Self {
         let (w, h) = image.dimensions();
-        let tex_scale = (MAX_TEX as f32 / w.max(h) as f32).min(1.0);
+        let tex_scale = tex_scale_for(w, h);
         let tex = ctx.load_texture("image", to_color_image(&image, tex_scale), TextureOptions::LINEAR);
         let [tw, th] = tex.resolution();
         let mask_tex = ctx.load_texture("mask", ColorImage::filled([tw, th], Color32::TRANSPARENT), TextureOptions::LINEAR);
@@ -216,8 +332,12 @@ impl Doc {
             path,
             save_path: None,
             original: image.clone(),
+            generation: 0,
             mask: GrayImage::new(w, h),
             mask_empty: true,
+            selection: None,
+            points: Vec::new(),
+            matte: None,
             image,
             tex_scale,
             tex,
@@ -233,27 +353,90 @@ impl Doc {
         vec2(self.image.width() as f32, self.image.height() as f32)
     }
 
-    fn set_image(&mut self, img: RgbaImage) {
-        self.image = img;
-        self.tex.set(to_color_image(&self.image, self.tex_scale), TextureOptions::LINEAR);
+    fn has_mask(&self) -> bool {
+        !self.mask_empty || self.selection.is_some()
     }
 
+    /// Replaces the image (any size). Masks, selection and cached results are reset.
+    fn set_image(&mut self, img: RgbaImage) {
+        // The mask always matches the image being replaced.
+        let resized = img.dimensions() != self.mask.dimensions();
+        self.image = img;
+        self.generation += 1;
+        self.points.clear();
+        self.selection = None;
+        let (w, h) = self.image.dimensions();
+        if resized {
+            self.tex_scale = tex_scale_for(w, h);
+            self.mask = GrayImage::new(w, h);
+            self.orig_tex = None;
+        } else {
+            self.mask.fill(0);
+        }
+        self.mask_empty = true;
+        self.tex.set(to_color_image(&self.image, self.tex_scale), TextureOptions::LINEAR);
+        let [tw, th] = self.tex.resolution();
+        self.mask_tex.set(ColorImage::filled([tw, th], Color32::TRANSPARENT), TextureOptions::LINEAR);
+    }
+
+    /// Applies an edit: the current image goes on the undo stack.
+    fn commit(&mut self, img: RgbaImage) {
+        self.undo.push(std::mem::take(&mut self.image));
+        // Keep memory bounded: fewer steps for big images.
+        let limit = (MAX_UNDO_BYTES / img.as_raw().len().max(1)).clamp(2, MAX_UNDO);
+        while self.undo.len() > limit {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.set_image(img);
+        self.dirty = true;
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo.pop() else { return false };
+        self.redo.push(std::mem::take(&mut self.image));
+        self.set_image(prev);
+        self.dirty = true;
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else { return false };
+        self.undo.push(std::mem::take(&mut self.image));
+        self.set_image(next);
+        self.dirty = true;
+        true
+    }
+
+    /// Clears painted mask, selection and its points.
     fn clear_mask(&mut self) {
-        if self.mask_empty {
+        if !self.has_mask() && self.points.is_empty() {
             return;
         }
         self.mask.fill(0);
         self.mask_empty = true;
+        self.selection = None;
+        self.points.clear();
         let [tw, th] = self.mask_tex.resolution();
         self.mask_tex.set(ColorImage::filled([tw, th], Color32::TRANSPARENT), TextureOptions::LINEAR);
     }
 
-    /// Redraws the whole overlay, e.g. after the brush colour changed.
-    fn recolor_mask(&mut self, color: Color32) {
-        if self.mask_empty {
+    fn masked_at(&self, x: u32, y: u32) -> bool {
+        self.mask.get_pixel(x, y).0[0] > 127 || self.selection.as_ref().is_some_and(|s| s.get_pixel(x, y).0[0] > 127)
+    }
+
+    fn set_selection(&mut self, sel: Option<GrayImage>, color: Color32) {
+        self.selection = sel;
+        self.refresh_overlay(color);
+    }
+
+    /// Redraws the whole overlay (painted mask ∪ selection), e.g. after a colour change.
+    fn refresh_overlay(&mut self, color: Color32) {
+        let [tw, th] = self.mask_tex.resolution();
+        if !self.has_mask() {
+            self.mask_tex.set(ColorImage::filled([tw, th], Color32::TRANSPARENT), TextureOptions::LINEAR);
             return;
         }
-        let [tw, th] = self.mask_tex.resolution();
         let (w, h) = self.mask.dimensions();
         let s = self.tex_scale;
         let mut pixels = Vec::with_capacity(tw * th);
@@ -261,10 +444,25 @@ impl Doc {
             let my = (((ty as f32 + 0.5) / s) as u32).min(h - 1);
             for tx in 0..tw {
                 let mx = (((tx as f32 + 0.5) / s) as u32).min(w - 1);
-                pixels.push(if self.mask.get_pixel(mx, my).0[0] > 127 { color } else { Color32::TRANSPARENT });
+                pixels.push(if self.masked_at(mx, my) { color } else { Color32::TRANSPARENT });
             }
         }
         self.mask_tex.set(ColorImage::new([tw, th], pixels), TextureOptions::LINEAR);
+    }
+
+    /// The mask handed to the inpainting model: painted strokes plus the selection,
+    /// grown a little because SAM hugs edges and inpainting needs some margin.
+    fn inpaint_mask(&self) -> GrayImage {
+        let mut m = self.mask.clone();
+        if let Some(sel) = &self.selection {
+            let (w, h) = sel.dimensions();
+            let grow = ((w.min(h) as f32 * 0.006).round() as u32).max(4);
+            let sel = dilate(sel, grow);
+            for (p, q) in m.pixels_mut().zip(sel.pixels()) {
+                p.0[0] = p.0[0].max(q.0[0]);
+            }
+        }
+        m
     }
 
     /// Paints a round dab into the mask and refreshes that part of the overlay texture.
@@ -304,11 +502,38 @@ impl Doc {
             for tx in tx0..tx1 {
                 let mx = (((tx as f32 + 0.5) / s) as u32).min(w - 1);
                 let my = (((ty as f32 + 0.5) / s) as u32).min(h - 1);
-                pixels.push(if self.mask.get_pixel(mx, my).0[0] > 127 { color } else { Color32::TRANSPARENT });
+                pixels.push(if self.masked_at(mx, my) { color } else { Color32::TRANSPARENT });
             }
         }
         self.mask_tex.set_partial([tx0, ty0], ColorImage::new([tx1 - tx0, ty1 - ty0], pixels), TextureOptions::LINEAR);
     }
+}
+
+/// Binary dilation by a square of radius `r` (two separable passes with prefix sums).
+fn dilate(m: &GrayImage, r: u32) -> GrayImage {
+    let (w, h) = m.dimensions();
+    let r = r as i64;
+    let pass = |src: &GrayImage, horizontal: bool| {
+        let (outer, inner) = if horizontal { (h, w) } else { (w, h) };
+        let mut out = GrayImage::new(w, h);
+        let mut pre = vec![0u32; inner as usize + 1];
+        for o in 0..outer {
+            for i in 0..inner {
+                let (x, y) = if horizontal { (i, o) } else { (o, i) };
+                pre[i as usize + 1] = pre[i as usize] + (src.get_pixel(x, y).0[0] > 127) as u32;
+            }
+            for i in 0..inner as i64 {
+                let a = (i - r).max(0) as usize;
+                let b = ((i + r + 1).min(inner as i64)) as usize;
+                if pre[b] > pre[a] {
+                    let (x, y) = if horizontal { (i as u32, o) } else { (o, i as u32) };
+                    out.put_pixel(x, y, Luma([255]));
+                }
+            }
+        }
+        out
+    };
+    pass(&pass(m, true), false)
 }
 
 fn to_color_image(img: &RgbaImage, scale: f32) -> ColorImage {
@@ -357,6 +582,15 @@ pub fn save_image(img: &RgbaImage, path: &Path, opts: &ExportOptions) -> Result<
     Ok(())
 }
 
+/// Multiplies the image's alpha by a matte (255 = keep).
+pub fn apply_matte(img: &RgbaImage, matte: &GrayImage) -> RgbaImage {
+    RgbaImage::from_fn(img.width(), img.height(), |x, y| {
+        let mut p = *img.get_pixel(x, y);
+        p.0[3] = ((p.0[3] as u32 * matte.get_pixel(x, y).0[0] as u32 + 127) / 255) as u8;
+        p
+    })
+}
+
 /// Composites `img` over a solid background colour.
 fn flatten(img: &RgbaImage, bg: [u8; 3]) -> image::RgbImage {
     image::RgbImage::from_fn(img.width(), img.height(), |x, y| {
@@ -392,6 +626,15 @@ struct MendApp {
     compare: bool,
     space_down: bool,
     export_open: bool,
+    mask_export_open: bool,
+    tool: Tool,
+    /// Action waiting for its model download.
+    pending: Option<Action>,
+    /// Image generation the worker has SAM embeddings for.
+    sam_generation: Option<u64>,
+    select_in_flight: u32,
+    checker: Option<TextureHandle>,
+    ctx: egui::Context,
     title: String,
     canvas_rect: Rect,
     #[cfg(feature = "selftest")]
@@ -420,6 +663,13 @@ impl MendApp {
             compare: false,
             space_down: false,
             export_open: false,
+            mask_export_open: false,
+            tool: Tool::Brush,
+            pending: None,
+            sam_generation: None,
+            select_in_flight: 0,
+            checker: None,
+            ctx: cc.egui_ctx.clone(),
             title: String::new(),
             canvas_rect: Rect::NOTHING,
             #[cfg(feature = "selftest")]
@@ -590,7 +840,7 @@ impl MendApp {
 
     fn run_inpaint(&mut self) {
         let Some(doc) = &self.doc else { return };
-        if doc.mask_empty || self.busy.is_some() {
+        if !doc.has_mask() || self.busy.is_some() {
             return;
         }
         if !models::is_downloaded(self.s.model) {
@@ -600,10 +850,71 @@ impl MendApp {
         self.busy = Some(format!("Removing with {}…", self.s.model.info().name));
         let _ = self.jobs.send(Job::Inpaint {
             image: doc.image.clone(),
-            mask: doc.mask.clone(),
+            mask: doc.inpaint_mask(),
             model: self.s.model,
             device: self.s.device,
         });
+    }
+
+    /// Runs `action` now, or downloads its model first and runs it afterwards.
+    fn request(&mut self, ctx: &egui::Context, action: Action) {
+        let id = action.model(&self.s);
+        if !models::is_downloaded(id) {
+            if self.downloading.is_some() {
+                self.error = Some("Another model is downloading; try again when it finishes.".into());
+                return;
+            }
+            self.pending = Some(action);
+            self.start_download(ctx, id);
+            return;
+        }
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(doc) = &self.doc else { return };
+        let device = self.s.device;
+        match action {
+            Action::Select => {
+                if doc.points.is_empty() {
+                    return;
+                }
+                // Only ship the image when the worker hasn't encoded this version yet.
+                let image = (self.sam_generation != Some(doc.generation)).then(|| doc.image.clone());
+                if image.is_some() {
+                    self.busy = Some("Analysing image…".into());
+                }
+                self.select_in_flight += 1;
+                let _ = self.jobs.send(Job::Select { image, generation: doc.generation, points: doc.points.clone(), device });
+            }
+            Action::Cutout | Action::ExportMask => {
+                let purpose = if action == Action::Cutout { MattePurpose::Cutout } else { MattePurpose::ExportMask };
+                if purpose == MattePurpose::ExportMask
+                    && let Some((g, _)) = &doc.matte
+                    && *g == doc.generation
+                {
+                    self.write_mask_dialog();
+                    return;
+                }
+                self.busy = Some("Finding the subject…".into());
+                let _ = self.jobs.send(Job::Matte { image: doc.image.clone(), generation: doc.generation, purpose, device });
+            }
+            Action::Upscale(factor) => {
+                let (w, h) = doc.image.dimensions();
+                let out = w as u64 * h as u64 * (factor * factor) as u64;
+                if out > MAX_UPSCALE_PIXELS {
+                    self.error = Some(format!(
+                        "{}× would make a {}×{} image ({} megapixels), too large to edit. Try 2×, or downscale first.",
+                        factor,
+                        w * factor,
+                        h * factor,
+                        out / 1_000_000
+                    ));
+                    return;
+                }
+                self.busy = Some(format!("Upscaling {factor}×…"));
+                let _ = self.jobs.send(Job::Upscale { image: doc.image.clone(), model: self.s.upscaler, factor, device });
+            }
+        }
     }
 
     fn start_download(&mut self, ctx: &egui::Context, id: ModelId) {
@@ -622,34 +933,50 @@ impl MendApp {
                     ctx.request_repaint();
                 }
             });
-            let _ = tx.send(Event::Downloaded(id, r.map(|_| ()).map_err(|e| format!("{e:#}"))));
+            let _ = tx.send(Event::Downloaded(id, r.map_err(|e| format!("{e:#}"))));
             ctx.request_repaint();
         });
     }
 
     fn undo(&mut self) {
+        let color = mask_color32(self.s.mask_color);
         let Some(doc) = &mut self.doc else { return };
-        if !doc.mask_empty {
+        if !doc.points.is_empty() && self.tool == Tool::Select {
+            // In select mode, undo removes the last click.
+            doc.points.pop();
+            if doc.points.is_empty() {
+                doc.set_selection(None, color);
+            } else {
+                let ctx = self.ctx.clone();
+                self.request(&ctx, Action::Select);
+            }
+        } else if doc.has_mask() {
             doc.clear_mask();
-        } else if let Some(prev) = doc.undo.pop() {
-            let cur = std::mem::replace(&mut doc.image, prev.clone());
-            doc.redo.push(cur);
-            doc.set_image(prev);
-            doc.dirty = true;
+        } else if doc.undo() {
+            self.view.fit = true;
         }
     }
 
     fn redo(&mut self) {
+        if let Some(doc) = &mut self.doc
+            && doc.redo()
+        {
+            self.view.fit = true;
+        }
+    }
+
+    fn commit_result(&mut self, img: RgbaImage, note: String) {
         let Some(doc) = &mut self.doc else { return };
-        if let Some(next) = doc.redo.pop() {
-            let cur = std::mem::replace(&mut doc.image, next.clone());
-            doc.undo.push(cur);
-            doc.set_image(next);
-            doc.dirty = true;
+        let resized = img.dimensions() != doc.image.dimensions();
+        doc.commit(img);
+        self.status = note;
+        if resized {
+            self.view.fit = true;
         }
     }
 
     fn handle_events(&mut self, ctx: &egui::Context) {
+        let color = mask_color32(self.s.mask_color);
         while let Ok(ev) = self.events.try_recv() {
             match ev {
                 Event::Loaded(m, r) => {
@@ -664,20 +991,82 @@ impl MendApp {
                     match r {
                         Ok((img, b, took)) => {
                             self.backend = Some((self.s.model, b));
-                            self.status = format!("Done in {:.2}s on {}", took.as_secs_f32(), b.label());
-                            if let Some(doc) = &mut self.doc {
-                                let prev = std::mem::replace(&mut doc.image, img.clone());
-                                doc.undo.push(prev);
-                                if doc.undo.len() > MAX_UNDO {
-                                    doc.undo.remove(0);
-                                }
-                                doc.redo.clear();
-                                doc.set_image(img);
-                                doc.clear_mask();
-                                doc.dirty = true;
+                            self.commit_result(img, format!("Removed in {:.2}s on {}", took.as_secs_f32(), b.label()));
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                Event::Selected { generation, points, result } => {
+                    self.select_in_flight = self.select_in_flight.saturating_sub(1);
+                    self.busy = None;
+                    match result {
+                        Ok((mask, b)) => {
+                            self.sam_generation = Some(generation);
+                            self.backend = Some((ModelId::Sam, b));
+                            // Ignore stale answers (image changed or more clicks since).
+                            if let Some(mask) = mask
+                                && let Some(doc) = &mut self.doc
+                                && doc.generation == generation
+                                && doc.points.len() == points
+                            {
+                                doc.set_selection(Some(mask), color);
+                                self.status = "Selected. Click to add, Shift+click to exclude, Enter to remove.".into();
+                            }
+                            // Clicks made while the image was still being analysed.
+                            if self.select_in_flight == 0
+                                && let Some(doc) = &self.doc
+                                && doc.generation == generation
+                                && !doc.points.is_empty()
+                                && doc.points.len() != points
+                            {
+                                self.request(ctx, Action::Select);
                             }
                         }
                         Err(e) => self.error = Some(e),
+                    }
+                }
+                Event::Matted { generation, purpose, result } => {
+                    self.busy = None;
+                    match result {
+                        Ok((matte, b, took)) => {
+                            self.backend = Some((ModelId::BiRefNet, b));
+                            let Some(doc) = &mut self.doc else { continue };
+                            if doc.generation != generation {
+                                continue;
+                            }
+                            match purpose {
+                                MattePurpose::Cutout => {
+                                    let out = apply_matte(&doc.image, &matte);
+                                    self.commit_result(out, format!("Background removed in {:.2}s on {}", took.as_secs_f32(), b.label()));
+                                    // The new image's subject matte is the same one.
+                                    if let Some(doc) = &mut self.doc {
+                                        doc.matte = Some((doc.generation, matte));
+                                    }
+                                }
+                                MattePurpose::ExportMask => {
+                                    doc.matte = Some((generation, matte));
+                                    self.write_mask_dialog();
+                                }
+                            }
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                Event::Upscaled(r) => {
+                    self.busy = None;
+                    match r {
+                        Ok((img, b, took)) => {
+                            self.backend = Some((self.s.upscaler, b));
+                            let note = format!("Upscaled to {}×{} in {:.1}s on {}", img.width(), img.height(), took.as_secs_f32(), b.label());
+                            self.commit_result(img, note);
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                Event::JobProgress(p) => {
+                    if let Some(b) = &mut self.busy {
+                        let base = b.split(" (").next().unwrap_or("").to_string();
+                        *b = format!("{base} ({:.0}%)", p * 100.0);
                     }
                 }
                 Event::Progress(id, p) => self.downloading = Some((id, p)),
@@ -686,15 +1075,124 @@ impl MendApp {
                     match r {
                         Ok(()) => {
                             self.status = format!("{} downloaded", id.info().name);
-                            if id == self.s.model {
+                            if let Some(a) = self.pending.take() {
+                                if a.model(&self.s) == id {
+                                    self.request(ctx, a);
+                                }
+                            } else if id == self.s.model {
                                 self.warm_up();
                             }
                         }
-                        Err(e) => self.error = Some(format!("Download failed: {e}")),
+                        Err(e) => {
+                            self.pending = None;
+                            self.error = Some(format!("Download failed: {e}"));
+                        }
                     }
                 }
             }
             ctx.request_repaint();
+        }
+    }
+
+    // ------------------------------------------------------------ mask export (darktable)
+
+    fn write_mask_dialog(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let o = &self.s.mask_export;
+        let mask = match o.source {
+            MaskSource::Subject => match &doc.matte {
+                Some((g, m)) if *g == doc.generation => m.clone(),
+                _ => return,
+            },
+            MaskSource::Selection => {
+                if !doc.has_mask() {
+                    self.error = Some("Nothing is selected or painted yet.".into());
+                    return;
+                }
+                let (w, h) = doc.mask.dimensions();
+                GrayImage::from_fn(w, h, |x, y| Luma([if doc.masked_at(x, y) { 255 } else { 0 }]))
+            }
+        };
+        let mut mask = if o.invert { GrayImage::from_fn(mask.width(), mask.height(), |x, y| Luma([255 - mask.get_pixel(x, y).0[0]])) } else { mask };
+        mask = match o.rotate {
+            90 => image::imageops::rotate90(&mask),
+            180 => image::imageops::rotate180(&mask),
+            270 => image::imageops::rotate270(&mask),
+            _ => mask,
+        };
+        let stem = doc.path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+        let mut dlg = rfd::FileDialog::new().set_title("Export mask").set_file_name(format!("{stem}_mask.png")).add_filter("PNG", &["png"]);
+        if let Some(d) = doc.path.parent() {
+            dlg = dlg.set_directory(d);
+        }
+        let Some(mut p) = dlg.save_file() else { return };
+        if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("png")) {
+            p.set_extension("png");
+        }
+        match mask.save_with_format(&p, image::ImageFormat::Png) {
+            Ok(()) => {
+                self.status = format!("Mask written to {}", p.display());
+                self.mask_export_open = false;
+            }
+            Err(e) => self.error = Some(format!("Couldn't write mask: {e}")),
+        }
+    }
+
+    fn mask_export_window(&mut self, ctx: &egui::Context) {
+        if !self.mask_export_open {
+            return;
+        }
+        let mut open = true;
+        let mut go = false;
+        egui::Window::new("Export mask")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                let o = &mut self.s.mask_export;
+                egui::Grid::new("maskexp").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                    ui.label("Mask");
+                    ui.vertical(|ui| {
+                        ui.radio_value(&mut o.source, MaskSource::Subject, "Subject (background removal, soft edges)");
+                        ui.radio_value(&mut o.source, MaskSource::Selection, "Current selection and brush strokes");
+                    });
+                    ui.end_row();
+                    ui.label("Rotate");
+                    ui.horizontal(|ui| {
+                        for r in [0u16, 90, 180, 270] {
+                            ui.radio_value(&mut o.rotate, r, format!("{r}°"));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Invert");
+                    ui.checkbox(&mut o.invert, "White = background");
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                ui.weak(
+                    "Greyscale PNG, white = masked. In darktable, load it with the \"external raster mask\" module; \
+                     it must have the raw file's sensor orientation, so rotate here if your photo was rotated.",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Export…").clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.mask_export_open = false;
+                    }
+                });
+            });
+        if !open {
+            self.mask_export_open = false;
+        }
+        if go {
+            match self.s.mask_export.source {
+                MaskSource::Subject => self.request(ctx, Action::ExportMask),
+                MaskSource::Selection => self.write_mask_dialog(),
+            }
         }
     }
 
@@ -720,6 +1218,13 @@ impl MendApp {
                 i.consume_key(Modifiers::NONE, Key::Num1),
             )
         });
+        let (brush_key, select_key) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::B), i.consume_key(Modifiers::NONE, Key::S)));
+        if brush_key {
+            self.tool = Tool::Brush;
+        }
+        if select_key {
+            self.set_tool(ctx, Tool::Select);
+        }
         if save_as && self.doc.is_some() {
             self.export_open = true;
         } else if save {
@@ -805,6 +1310,7 @@ impl eframe::App for MendApp {
                 }
             });
         self.export_window(&ctx);
+        self.mask_export_window(&ctx);
         self.error_window(&ctx);
         if self.busy.is_some() || self.downloading.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -827,6 +1333,26 @@ impl MendApp {
         }
     }
 
+    fn set_tool(&mut self, ctx: &egui::Context, tool: Tool) {
+        self.tool = tool;
+        if tool != Tool::Select {
+            return;
+        }
+        if !models::is_downloaded(ModelId::Sam) {
+            self.start_download(ctx, ModelId::Sam);
+            return;
+        }
+        // Encode the image now so the first click is instant.
+        if let Some(doc) = &self.doc
+            && self.sam_generation != Some(doc.generation)
+            && self.busy.is_none()
+        {
+            self.busy = Some("Analysing image…".into());
+            self.select_in_flight += 1;
+            let _ = self.jobs.send(Job::Select { image: Some(doc.image.clone()), generation: doc.generation, points: Vec::new(), device: self.s.device });
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let has_doc = self.doc.is_some();
@@ -840,7 +1366,7 @@ impl MendApp {
             self.export_open = true;
         }
         ui.separator();
-        let can_undo = self.doc.as_ref().is_some_and(|d| !d.undo.is_empty() || !d.mask_empty);
+        let can_undo = self.doc.as_ref().is_some_and(|d| !d.undo.is_empty() || d.has_mask());
         let can_redo = self.doc.as_ref().is_some_and(|d| !d.redo.is_empty());
         if ui.add_enabled(can_undo, egui::Button::new("Undo")).on_hover_text("Undo (Ctrl+Z)").clicked() {
             self.undo();
@@ -850,36 +1376,87 @@ impl MendApp {
         }
         ui.separator();
 
-        ui.label("Model");
+        let mut tool = self.tool;
+        ui.selectable_value(&mut tool, Tool::Brush, "Brush").on_hover_text("Paint over what should go (B)");
+        let sam_note = if models::is_downloaded(ModelId::Sam) {
+            String::new()
+        } else {
+            format!("\nDownloads {} ({:.0} MB) on first use", ModelId::Sam.info().name, ModelId::Sam.info().download_size() as f32 / 1e6)
+        };
+        ui.selectable_value(&mut tool, Tool::Select, "Select")
+            .on_hover_text(format!("Click an object to select it, Shift+click to exclude an area (S){sam_note}"));
+        if tool != self.tool {
+            self.set_tool(&ctx, tool);
+        }
+        if self.tool == Tool::Brush {
+            ui.add(egui::Slider::new(&mut self.s.brush, 4.0..=400.0).logarithmic(true).suffix(" px"))
+                .on_hover_text("Brush size (mouse wheel, [ and ])");
+        }
+        let prev_color = self.s.mask_color;
+        ui.color_edit_button_srgba_unmultiplied(&mut self.s.mask_color).on_hover_text("Mask colour and opacity");
+        if self.s.mask_color != prev_color
+            && let Some(d) = &mut self.doc
+        {
+            d.refresh_overlay(mask_color32(self.s.mask_color));
+        }
+        if self.tool == Tool::Brush {
+            ui.checkbox(&mut self.s.auto_run, "Auto").on_hover_text("Remove as soon as you release the mouse");
+        }
+        ui.separator();
+
         let prev_model = self.s.model;
         egui::ComboBox::from_id_salt("model").selected_text(self.s.model.info().name).show_ui(ui, |ui| {
-            for m in MODELS {
+            for m in ModelId::of_kind(Kind::Inpaint) {
                 let mark = if models::is_downloaded(m.id) { "" } else { "  (not downloaded)" };
                 ui.selectable_value(&mut self.s.model, m.id, format!("{}{mark}", m.name)).on_hover_text(m.blurb);
             }
-        });
+        })
+        .response
+        .on_hover_text("Inpainting model");
         if self.s.model != prev_model {
             self.backend = None;
             self.warm_up();
         }
         self.download_widget(ui, self.s.model);
-        ui.separator();
-
-        ui.label("Brush");
-        ui.add(egui::Slider::new(&mut self.s.brush, 4.0..=400.0).logarithmic(true).suffix(" px"))
-            .on_hover_text("Brush size ( [ and ] )");
-        let prev_color = self.s.mask_color;
-        ui.color_edit_button_srgba_unmultiplied(&mut self.s.mask_color).on_hover_text("Brush colour and opacity");
-        if self.s.mask_color != prev_color
-            && let Some(d) = &mut self.doc
-        {
-            d.recolor_mask(mask_color32(self.s.mask_color));
-        }
-        ui.checkbox(&mut self.s.auto_run, "Auto").on_hover_text("Remove as soon as you release the mouse");
-        let can_run = self.busy.is_none() && self.doc.as_ref().is_some_and(|d| !d.mask_empty);
-        if ui.add_enabled(can_run, egui::Button::new("Remove")).on_hover_text("Run on the painted area (Enter)").clicked() {
+        let can_run = self.busy.is_none() && self.doc.as_ref().is_some_and(|d| d.has_mask());
+        if ui.add_enabled(can_run, egui::Button::new("Remove")).on_hover_text("Fill in the masked area (Enter)").clicked() {
             self.run_inpaint();
         }
+        ui.separator();
+
+        ui.add_enabled_ui(has_doc && self.busy.is_none(), |ui| {
+            ui.menu_button("Image", |ui| {
+                let dl = |id: ModelId| {
+                    if models::is_downloaded(id) { String::new() } else { format!("  (downloads {:.0} MB)", id.info().download_size() as f32 / 1e6) }
+                };
+                if ui.button(format!("Remove background{}", dl(ModelId::BiRefNet))).clicked() {
+                    self.request(&ctx, Action::Cutout);
+                    ui.close();
+                }
+                ui.separator();
+                let up = self.s.upscaler;
+                if ui.button(format!("Upscale 2×{}", dl(up))).clicked() {
+                    self.request(&ctx, Action::Upscale(2));
+                    ui.close();
+                }
+                if ui.button(format!("Upscale 4×{}", dl(up))).clicked() {
+                    self.request(&ctx, Action::Upscale(4));
+                    ui.close();
+                }
+                ui.horizontal(|ui| {
+                    ui.weak("Upscaler");
+                    for m in ModelId::of_kind(Kind::Upscale) {
+                        ui.radio_value(&mut self.s.upscaler, m.id, if m.id == ModelId::EsrganFast { "Fast" } else { "Sharper" })
+                            .on_hover_text(m.blurb);
+                    }
+                });
+                ui.separator();
+                if ui.button("Export mask for darktable…").clicked() {
+                    self.mask_export_open = true;
+                    ui.close();
+                }
+            });
+        });
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let prev = self.s.device;
@@ -890,6 +1467,7 @@ impl MendApp {
             });
             if self.s.device != prev {
                 self.backend = None;
+                self.sam_generation = None;
                 self.warm_up();
             }
             ui.label("Device");
@@ -902,7 +1480,7 @@ impl MendApp {
                 ui.add(egui::ProgressBar::new(p).desired_width(140.0).show_percentage().text(format!("{} {:.0}%", id.info().name, p * 100.0)));
             }
             _ if !models::is_downloaded(id) => {
-                let mb = id.info().size as f32 / 1e6;
+                let mb = id.info().download_size() as f32 / 1e6;
                 if ui
                     .add_enabled(self.downloading.is_none(), egui::Button::new(format!("Download ({mb:.0} MB)")))
                     .clicked()
@@ -931,7 +1509,10 @@ impl MendApp {
                     ui.label(format!("{}×{}  {:.0}%", d.image.width(), d.image.height(), self.view.zoom * ui.ctx().pixels_per_point() * 100.0));
                     ui.separator();
                 }
-                ui.weak("Scroll: brush size · Ctrl+scroll: zoom · Space+drag: pan · Hold C: compare");
+                ui.weak(match self.tool {
+                    Tool::Brush => "Scroll: brush size · Ctrl+scroll: zoom · Space+drag: pan · Hold C: compare",
+                    Tool::Select => "Click: select · Shift+click: exclude · Enter: remove · Esc: clear · Ctrl+scroll: zoom",
+                });
             });
         });
     }
@@ -971,11 +1552,12 @@ impl MendApp {
             ui.weak(if hovering { "Drop to open" } else { "…or drop an image onto the window" });
             ui.add_space(24.0);
             ui.label(egui::RichText::new("Models").strong());
-            for m in MODELS {
+            ui.weak("Each downloads once, the first time you use it.");
+            for m in models::MODELS {
                 ui.horizontal(|ui| {
                     // Centre each row manually.
-                    ui.add_space((ui.available_width() - 460.0).max(0.0) / 2.0);
-                    ui.label(egui::RichText::new(m.name).strong());
+                    ui.add_space((ui.available_width() - 520.0).max(0.0) / 2.0);
+                    ui.label(egui::RichText::new(m.name).strong()).on_hover_text(format!("Licence: {}", m.licence));
                     ui.weak(m.blurb);
                     if models::is_downloaded(m.id) {
                         ui.label("ready");
@@ -1041,7 +1623,12 @@ impl MendApp {
         } else {
             doc.tex.id()
         };
-        painter.rect_filled(img_rect, 0.0, Color32::from_gray(40));
+        // Checkerboard behind transparent areas (8px squares on screen).
+        let checker = self.checker.get_or_insert_with(|| {
+            let (a, b) = (Color32::from_gray(70), Color32::from_gray(100));
+            ui.ctx().load_texture("checker", ColorImage::new([2, 2], vec![a, b, b, a]), TextureOptions::NEAREST_REPEAT)
+        });
+        painter.image(checker.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), (img_rect.size() / 16.0).to_pos2()), Color32::WHITE);
         painter.image(tex, img_rect, uv, Color32::WHITE);
         if !self.compare {
             painter.image(doc.mask_tex.id(), img_rect, uv, Color32::WHITE);
@@ -1051,7 +1638,8 @@ impl MendApp {
 
         // Paint the mask.
         let mut stroke_done = false;
-        let painting = self.busy.is_none()
+        let painting = self.tool == Tool::Brush
+            && self.busy.is_none()
             && !self.export_open
             && !space
             && !self.compare
@@ -1068,9 +1656,32 @@ impl MendApp {
             stroke_done = true;
         }
 
-        // Brush cursor.
-        if let Some(h) = resp.hover_pos()
+        // Select tool: a click adds a point (Shift = exclude).
+        let mut select_now = false;
+        if self.tool == Tool::Select && !space && !self.compare && resp.clicked_by(PointerButton::Primary)
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let ip = ((pos - img_rect.min) / v.zoom).to_pos2();
+            if ip.x >= 0.0 && ip.y >= 0.0 && ip.x < size.x && ip.y < size.y {
+                let include = !ui.input(|i| i.modifiers.shift);
+                doc.points.push(SamPoint { x: ip.x, y: ip.y, include });
+                select_now = true;
+            }
+        }
+        if !self.compare {
+            for p in &doc.points {
+                let c = img_rect.min + vec2(p.x, p.y) * v.zoom;
+                let fill = if p.include { Color32::from_rgb(60, 200, 90) } else { Color32::from_rgb(230, 70, 60) };
+                painter.circle(c, 6.0, fill, Stroke::new(2.0, Color32::WHITE));
+            }
+        }
+
+        // Cursor.
+        if self.tool == Tool::Select && resp.hovered() && !space && !panning {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        } else if let Some(h) = resp.hover_pos()
             && !space
+            && self.tool == Tool::Brush
         {
             let r = self.s.brush / 2.0;
             painter.circle_stroke(h, r, Stroke::new(3.0, Color32::from_black_alpha(160)));
@@ -1090,6 +1701,10 @@ impl MendApp {
 
         if stroke_done && self.s.auto_run {
             self.run_inpaint();
+        }
+        if select_now {
+            let ctx = ui.ctx().clone();
+            self.request(&ctx, Action::Select);
         }
     }
 }
@@ -1141,6 +1756,9 @@ mod selftest {
     pub fn step(app: &mut MendApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if app.selftest.as_ref().is_some_and(|s| s.nav) {
             return step_nav(app, ctx, raw);
+        }
+        if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "tools") {
+            return step_tools(app, ctx, raw);
         }
         let Some(sc) = app.selftest.as_mut() else { return };
         sc.frame += 1;
@@ -1232,6 +1850,85 @@ mod selftest {
 
     fn space(raw: &mut egui::RawInput, pressed: bool) {
         raw.events.push(Event::Key { key: Key::Space, physical_key: Some(Key::Space), pressed, repeat: false, modifiers: Modifiers::NONE });
+    }
+
+    /// Cutout → undo → select (click) → remove (Enter) → upscale 2×, with screenshots.
+    fn step_tools(app: &mut MendApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let sc = app.selftest.as_mut().unwrap();
+        sc.frame += 1;
+        let (frame, stage, out) = (sc.frame, sc.stage, sc.out.clone());
+        ctx.request_repaint();
+        let idle = app.busy.is_none() && app.select_in_flight == 0 && app.downloading.is_none();
+        let ready = idle && app.doc.is_some() && app.canvas_rect.is_positive();
+        let next = |app: &mut MendApp| {
+            let sc = app.selftest.as_mut().unwrap();
+            sc.stage += 1;
+            sc.frame = 0;
+        };
+        let info = |app: &MendApp, label: &str| {
+            let d = app.doc.as_ref().unwrap();
+            let transparent = d.image.pixels().filter(|p| p.0[3] < 128).count();
+            eprintln!(
+                "selftest: {label}: {}x{}, undo {}, transparent px {transparent}, selection px {}, status '{}', error {:?}",
+                d.image.width(),
+                d.image.height(),
+                d.undo.len(),
+                d.selection.as_ref().map_or(0, |s| s.pixels().filter(|p| p.0[0] > 127).count()),
+                app.status,
+                app.error
+            );
+        };
+        match stage {
+            0 if ready && frame > 30 => {
+                app.request(ctx, Action::Cutout);
+                next(app);
+            }
+            1 if idle && frame > 5 => {
+                info(app, "cutout");
+                shot(ctx, out.join("t1-cutout.png"));
+                next(app);
+            }
+            2 if frame > 10 => {
+                app.undo();
+                app.set_tool(ctx, Tool::Select);
+                next(app);
+            }
+            3 if idle && frame > 5 && app.sam_generation.is_some() => {
+                // Click the disc centre.
+                let d = app.doc.as_ref().unwrap();
+                let p = app.canvas_rect.min + app.view.pan + vec2(d.image.width() as f32 * 0.6, 500.0) * app.view.zoom;
+                raw.events.push(Event::PointerMoved(p));
+                raw.events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+                raw.events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                next(app);
+            }
+            4 if idle && frame > 10 => {
+                info(app, "select");
+                shot(ctx, out.join("t2-selected.png"));
+                next(app);
+            }
+            5 if frame > 5 => {
+                raw.events.push(Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+                next(app);
+            }
+            6 if idle && frame > 10 => {
+                raw.events.push(Event::PointerGone);
+                info(app, "removed");
+                shot(ctx, out.join("t3-removed.png"));
+                next(app);
+            }
+            7 if frame > 5 => {
+                app.request(ctx, Action::Upscale(2));
+                next(app);
+            }
+            8 if idle && frame > 10 => {
+                info(app, "upscaled");
+                shot(ctx, out.join("t4-upscaled.png"));
+                next(app);
+            }
+            9 if frame > 10 => ctx.send_viewport_cmd(ViewportCommand::Close),
+            _ => {}
+        }
     }
 
     fn step_nav(app: &mut MendApp, ctx: &egui::Context, raw: &mut egui::RawInput) {

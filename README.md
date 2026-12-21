@@ -2,14 +2,16 @@
 
 Remove unwanted objects from photos: paint over them and an inpainting model fills in the background.
 
-- **Models:** LaMa (best quality) and MI-GAN (fast). Downloaded on first use to `~/.local/share/mend/models` (or `MEND_MODELS_DIR`).
+- **Models:** LaMa and MI-GAN (inpainting), SAM 2.1 tiny (click-to-select), BiRefNet lite (background removal), Real-ESRGAN (4× upscaling). Each downloads on first use to `~/.local/share/mend/models` (or `MEND_MODELS_DIR`).
 - **Hardware:** ONNX Runtime with the WebGPU provider: Vulkan on Linux, D3D12 on Windows, Metal on macOS. Works on AMD, NVIDIA, Intel and Apple GPUs with no CUDA/ROCm install; falls back to CPU.
 
 ## Use
 
-Open or drop an image, paint over what should go, release the mouse. Scroll changes the brush size, Ctrl+scroll zooms, Space+drag (or right/middle-drag) pans, hold `C` to compare with the original, `Ctrl+Z` undoes. The colour swatch next to the brush sets the overlay colour and opacity. Export… (`Ctrl+Shift+E`) picks PNG, JPEG (quality) or lossless WebP, output size and transparency handling; `Ctrl+S` re-exports to the same file.
+Open or drop an image, paint over what should go (or press `S` and click an object; Shift+click excludes, Enter removes), release the mouse. Scroll changes the brush size, Ctrl+scroll zooms, Space+drag (or right/middle-drag) pans, hold `C` to compare with the original, `Ctrl+Z` undoes. The colour swatch next to the brush sets the overlay colour and opacity. Export… (`Ctrl+Shift+E`) picks PNG, JPEG (quality) or lossless WebP, output size and transparency handling; `Ctrl+S` re-exports to the same file.
 
-Headless: `mend inpaint photo.jpg mask.png out.png [--model lama|migan] [--device auto|gpu|cpu]`
+The Image menu removes the background, upscales 2× or 4×, and exports a greyscale mask PNG for darktable's *external raster mask* module.
+
+Headless: `mend inpaint | segment | remove-bg | upscale | download`; see `mend --help`.
 
 ## Build
 
