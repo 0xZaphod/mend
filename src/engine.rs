@@ -13,6 +13,20 @@ use ort::{
 };
 use std::collections::HashMap;
 
+/// Set when the app is closing: long loops stop early so the worker can shut down
+/// (and drop ONNX Runtime / Dawn) before the process exits.
+pub static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn check_cancel() -> Result<()> {
+    if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+        bail!("cancelled");
+    }
+    Ok(())
+}
+
+/// Error text when the worker has no SAM embedding for the requested image version.
+pub const SAM_CACHE_MISS: &str = "image changed; select again";
+
 /// Edge length every supported model is run at.
 const MODEL_SIZE: u32 = 512;
 
@@ -180,6 +194,7 @@ impl Engine {
         let sessions = &mut self.sessions.get_mut(&id).expect("loaded").0;
         let mut out = image.clone();
         for r in regions {
+            check_cancel()?;
             let crop = crop_for(r, image.width(), image.height());
             let src = imageops::crop_imm(&out, crop.x, crop.y, crop.w, crop.h).to_image();
             let m = imageops::crop_imm(mask, crop.x, crop.y, crop.w, crop.h).to_image();
@@ -217,7 +232,7 @@ impl Engine {
         }
         let _backend = self.load(ModelId::Sam)?;
         let sessions = &mut self.sessions.get_mut(&ModelId::Sam).expect("loaded").0;
-        let cache = self.sam.as_ref().filter(|c| c.generation == generation).context("image changed; select again")?;
+        let cache = self.sam.as_ref().filter(|c| c.generation == generation).context(SAM_CACHE_MISS)?;
         let (w, h) = cache.size;
         let (sx, sy) = (SAM_SIZE as f32 / w as f32, SAM_SIZE as f32 / h as f32);
         let coords: Vec<f32> = points.iter().flat_map(|p| [p.x * sx, p.y * sy]).collect();
@@ -278,6 +293,7 @@ impl Engine {
         let plane = (t * t) as usize;
         for ty in 0..ny {
             for tx in 0..nx {
+                check_cancel()?;
                 // Tile origin in source pixels (may hang off the edge; edges are replicated).
                 let ox = (tx * step) as i64 - UPSCALE_PAD as i64;
                 let oy = (ty * step) as i64 - UPSCALE_PAD as i64;
@@ -560,5 +576,341 @@ mod tests {
         assert_eq!(mask_regions(&m).len(), 2);
         m.put_pixel(300, 120, Luma([255]));
         assert_eq!(mask_regions(&m).len(), 2, "nearby stroke merges into first region");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum BlurKind {
+    Gaussian,
+    /// Disc-shaped (bokeh) blur that turns highlights into discs, like a wide aperture.
+    Lens,
+    /// Straight streaks at `angle` degrees (0 = horizontal).
+    Motion { angle: f32 },
+    /// Radial streaks towards the subject, like zooming during the exposure.
+    Zoom,
+}
+
+impl BlurKind {
+    pub fn from_name(s: &str, angle: f32) -> Option<Self> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "gaussian" => BlurKind::Gaussian,
+            "lens" | "bokeh" => BlurKind::Lens,
+            "motion" => BlurKind::Motion { angle },
+            "zoom" | "radial" => BlurKind::Zoom,
+            _ => return None,
+        })
+    }
+}
+
+/// Highlight emphasis for the lens blur: blur in a space where bright values dominate.
+const LENS_GAMMA: f32 = 3.0;
+
+/// Blurs everything but the subject (`matte`: 255 = subject). `strength` 1–100 scales
+/// with image size (100 ≈ a 10 %-of-the-longer-side blur radius).
+///
+/// The background is blurred with the subject masked out and renormalised, so the
+/// subject doesn't bleed into a halo. Large blurs run on a downscaled copy (blurred
+/// content has no fine detail) and are upsampled; the subject stays full resolution.
+pub fn blur_background(image: &RgbaImage, matte: &GrayImage, kind: BlurKind, strength: f32) -> RgbaImage {
+    let (w, h) = image.dimensions();
+    let resized;
+    let matte = if matte.dimensions() == (w, h) {
+        matte
+    } else {
+        resized = imageops::resize(matte, w, h, imageops::FilterType::Triangle);
+        &resized
+    };
+    let radius = (strength.clamp(0.0, 100.0) / 100.0) * 0.1 * w.max(h) as f32;
+    if w == 0 || h == 0 || radius < 1.0 {
+        return image.clone();
+    }
+    // Work at a scale where the blur radius is ~12 px.
+    let k = ((radius / 12.0).floor() as u32).max(1);
+    let (lw, lh) = (w.div_ceil(k) as usize, h.div_ceil(k) as usize);
+    let lr = radius / k as f32;
+    let encode = |v: u8| if kind == BlurKind::Lens { (v as f32 / 255.0).powf(LENS_GAMMA) } else { v as f32 / 255.0 };
+    let decode = |v: f32| if kind == BlurKind::Lens { v.max(0.0).powf(1.0 / LENS_GAMMA) * 255.0 } else { v * 255.0 };
+
+    // Low-res planes: background weight and weighted colour (area average of k×k blocks).
+    let mut planes = vec![vec![0f32; lw * lh]; 4];
+    for (x, y, p) in image.enumerate_pixels() {
+        let wt = 1.0 - matte.get_pixel(x, y).0[0] as f32 / 255.0;
+        let i = (y / k) as usize * lw + (x / k) as usize;
+        planes[3][i] += wt;
+        for c in 0..3 {
+            planes[c][i] += encode(p.0[c]) * wt;
+        }
+    }
+
+    // Centre for the zoom blur: centroid of the subject (image centre if none).
+    let centre = {
+        let (mut sx, mut sy, mut sm) = (0f64, 0f64, 0f64);
+        for (x, y, p) in matte.enumerate_pixels() {
+            let m = p.0[0] as f64;
+            sx += x as f64 * m;
+            sy += y as f64 * m;
+            sm += m;
+        }
+        if sm > 0.0 { ((sx / sm) as f32 / k as f32, (sy / sm) as f32 / k as f32) } else { (lw as f32 / 2.0, lh as f32 / 2.0) }
+    };
+
+    let planes: Vec<Vec<f32>> = planes
+        .into_iter()
+        .map(|mut p| match kind {
+            BlurKind::Gaussian => {
+                gaussian_approx(&mut p, lw, lh, lr / 2.0);
+                p
+            }
+            BlurKind::Lens => disc_blur(&p, lw, lh, lr),
+            BlurKind::Motion { angle } => {
+                let (s, c) = angle.to_radians().sin_cos();
+                line_blur(&p, lw, lh, |_, _| (c * lr, s * lr))
+            }
+            BlurKind::Zoom => {
+                // Streak length grows with distance from the centre.
+                let scale = (lr / (lw.max(lh) as f32 * 0.5)).min(0.5);
+                line_blur(&p, lw, lh, |x, y| ((centre.0 - x) * scale, (centre.1 - y) * scale))
+            }
+        })
+        .collect();
+
+    // Renormalise at low resolution. Cells with almost no background (inside or right
+    // next to the subject) are unreliable, so fill them from their neighbours instead of
+    // dividing by ~0, which would smear noise along the subject's edge.
+    let mut colour = vec![vec![0f32; lw * lh]; 3];
+    let mut valid = vec![false; lw * lh];
+    for i in 0..lw * lh {
+        let wt = planes[3][i];
+        if wt > 0.05 {
+            valid[i] = true;
+            for c in 0..3 {
+                colour[c][i] = planes[c][i] / wt;
+            }
+        }
+    }
+    fill_invalid(&mut colour, &mut valid, lw, lh);
+
+    // Upsample (bilinear) and composite under the full-resolution subject.
+    let sample = |pl: &[f32], fx: f32, fy: f32| {
+        let x = (fx - 0.5).clamp(0.0, (lw - 1) as f32);
+        let y = (fy - 0.5).clamp(0.0, (lh - 1) as f32);
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(lw - 1), (y0 + 1).min(lh - 1));
+        let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+        let a = pl[y0 * lw + x0] * (1.0 - tx) + pl[y0 * lw + x1] * tx;
+        let b = pl[y1 * lw + x0] * (1.0 - tx) + pl[y1 * lw + x1] * tx;
+        a * (1.0 - ty) + b * ty
+    };
+    let any_valid = valid.iter().any(|&v| v);
+    let mut out = image.clone();
+    let kf = k as f32;
+    for (x, y, px) in out.enumerate_pixels_mut() {
+        let a = matte.get_pixel(x, y).0[0] as f32 / 255.0;
+        if a >= 1.0 || !any_valid {
+            continue;
+        }
+        let (fx, fy) = ((x as f32 + 0.5) / kf, (y as f32 + 0.5) / kf);
+        for c in 0..3 {
+            let bg = decode(sample(&colour[c], fx, fy));
+            px.0[c] = (px.0[c] as f32 * a + bg * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// Fills cells where `valid` is false with the mean of valid neighbours, growing inwards
+/// until everything is filled (a simple push of known colour into the holes).
+fn fill_invalid(colour: &mut [Vec<f32>], valid: &mut [bool], w: usize, h: usize) {
+    if !valid.iter().any(|&v| v) {
+        return;
+    }
+    let mut pending: Vec<usize> = (0..w * h).filter(|&i| !valid[i]).collect();
+    while !pending.is_empty() {
+        let mut filled = Vec::new();
+        for &i in &pending {
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            let (mut sum, mut n) = ([0f32; 3], 0);
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                    continue;
+                }
+                let j = ny as usize * w + nx as usize;
+                if valid[j] {
+                    for c in 0..3 {
+                        sum[c] += colour[c][j];
+                    }
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                filled.push((i, sum.map(|v| v / n as f32)));
+            }
+        }
+        if filled.is_empty() {
+            break;
+        }
+        for (i, c) in &filled {
+            for k in 0..3 {
+                colour[k][*i] = c[k];
+            }
+            valid[*i] = true;
+        }
+        pending.retain(|&i| !valid[i]);
+    }
+}
+
+/// Sum over a disc of radius `r` (zero outside the image; callers renormalise by the
+/// equally blurred weight plane). O(pixels × r) via per-row prefix sums.
+fn disc_blur(src: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
+    let mut pre = vec![0f32; (w + 1) * h];
+    for y in 0..h {
+        for x in 0..w {
+            pre[y * (w + 1) + x + 1] = pre[y * (w + 1) + x] + src[y * w + x];
+        }
+    }
+    let ri = r.ceil() as i64;
+    let spans: Vec<(i64, i64)> = (-ri..=ri).filter_map(|dy| {
+        let hw2 = r * r - (dy * dy) as f32;
+        (hw2 >= 0.0).then(|| (dy, hw2.sqrt().floor() as i64))
+    }).collect();
+    let mut out = vec![0f32; w * h];
+    for y in 0..h as i64 {
+        for x in 0..w as i64 {
+            let mut acc = 0.0;
+            for &(dy, hw) in &spans {
+                let yy = y + dy;
+                if yy < 0 || yy >= h as i64 {
+                    continue;
+                }
+                let a = (x - hw).max(0) as usize;
+                let b = ((x + hw + 1).min(w as i64)) as usize;
+                let row = yy as usize * (w + 1);
+                acc += pre[row + b] - pre[row + a];
+            }
+            out[y as usize * w + x as usize] = acc;
+        }
+    }
+    out
+}
+
+/// Averages bilinear samples along a line centred on each pixel; `dir(x, y)` gives the
+/// half-length vector. Samples outside the image count as zero (renormalised later).
+fn line_blur(src: &[f32], w: usize, h: usize, dir: impl Fn(f32, f32) -> (f32, f32)) -> Vec<f32> {
+    let at = |x: f32, y: f32| -> f32 {
+        if x < 0.0 || y < 0.0 || x > (w - 1) as f32 || y > (h - 1) as f32 {
+            return 0.0;
+        }
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+        let a = src[y0 * w + x0] * (1.0 - tx) + src[y0 * w + x1] * tx;
+        let b = src[y1 * w + x0] * (1.0 - tx) + src[y1 * w + x1] * tx;
+        a * (1.0 - ty) + b * ty
+    };
+    let mut out = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = dir(x as f32, y as f32);
+            let n = ((dx * dx + dy * dy).sqrt().ceil() as i32).max(1);
+            let mut acc = 0.0;
+            for i in -n..=n {
+                let t = i as f32 / n as f32;
+                acc += at(x as f32 + dx * t, y as f32 + dy * t);
+            }
+            out[y * w + x] = acc / (2 * n + 1) as f32;
+        }
+    }
+    out
+}
+
+/// Three box blurs ≈ Gaussian with standard deviation `sigma`, O(pixels) for any sigma.
+fn gaussian_approx(data: &mut [f32], w: usize, h: usize, sigma: f32) {
+    // Box widths for 3 passes (Kovesi / Wells).
+    let ideal = (12.0 * sigma * sigma / 3.0 + 1.0).sqrt();
+    let mut wl = ideal.floor() as i64;
+    if wl % 2 == 0 {
+        wl -= 1;
+    }
+    let wu = wl + 2;
+    let m = ((12.0 * sigma * sigma - 3.0 * (wl * wl) as f32 - 12.0 * wl as f32 - 9.0) / (-4.0 * wl as f32 - 4.0)).round() as i64;
+    let mut tmp = vec![0f32; data.len()];
+    for pass in 0..3 {
+        let r = (((if pass < m { wl } else { wu }) - 1) / 2).max(0) as usize;
+        if r == 0 {
+            continue;
+        }
+        box_blur_h(data, &mut tmp, w, h, r);
+        box_blur_v(&tmp, data, w, h, r);
+    }
+}
+
+/// Horizontal running-mean blur with edge clamping.
+fn box_blur_h(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+    let inv = 1.0 / (2 * r + 1) as f32;
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let out = &mut dst[y * w..(y + 1) * w];
+        let at = |i: i64| row[i.clamp(0, w as i64 - 1) as usize];
+        // f64 running sum: f32 drifts over very wide rows.
+        let mut acc: f64 = (-(r as i64)..=r as i64).map(|i| at(i) as f64).sum();
+        for (x, o) in out.iter_mut().enumerate() {
+            *o = acc as f32 * inv;
+            acc += (at(x as i64 + r as i64 + 1) - at(x as i64 - r as i64)) as f64;
+        }
+    }
+}
+
+/// Vertical running-mean blur with edge clamping.
+fn box_blur_v(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let mut acc = vec![0f64; w];
+    let at = |x: usize, y: i64| src[y.clamp(0, h as i64 - 1) as usize * w + x];
+    for (x, a) in acc.iter_mut().enumerate() {
+        *a = (-(r as i64)..=r as i64).map(|y| at(x, y) as f64).sum();
+    }
+    for y in 0..h {
+        for x in 0..w {
+            dst[y * w + x] = acc[x] as f32 * inv;
+            acc[x] += (at(x, y as i64 + r as i64 + 1) - at(x, y as i64 - r as i64)) as f64;
+        }
+    }
+}
+
+#[cfg(test)]
+mod blur_tests {
+    use super::*;
+
+    #[test]
+    fn box_blur_keeps_constant_and_mass() {
+        let (w, h) = (50, 30);
+        let mut d = vec![1.0f32; w * h];
+        gaussian_approx(&mut d, w, h, 4.0);
+        assert!(d.iter().all(|v| (v - 1.0).abs() < 1e-4));
+    }
+
+    #[test]
+    fn subject_stays_sharp_background_blurs() {
+        // Checkerboard image; subject = left half.
+        let img = RgbaImage::from_fn(200, 100, |x, y| {
+            let v = if (x / 4 + y / 4) % 2 == 0 { 255 } else { 0 };
+            image::Rgba([v, v, v, 255])
+        });
+        let matte = GrayImage::from_fn(200, 100, |x, _| Luma([if x < 100 { 255 } else { 0 }]));
+        for kind in [BlurKind::Gaussian, BlurKind::Lens, BlurKind::Motion { angle: 30.0 }, BlurKind::Zoom] {
+            check_kind(&img, &matte, kind);
+        }
+    }
+
+    fn check_kind(img: &RgbaImage, matte: &GrayImage, kind: BlurKind) {
+        let out = blur_background(img, matte, kind, 50.0);
+        // Subject pixels unchanged.
+        assert_eq!(out.get_pixel(10, 10), img.get_pixel(10, 10));
+        // Background deep inside is averaged towards grey.
+        let p = out.get_pixel(170, 50).0[0];
+        // Lens blur averages in a highlight-weighted space, so it lands brighter.
+        assert!((60..=215).contains(&p), "{kind:?}: background pixel {p}");
+        // Alpha preserved.
+        assert_eq!(out.get_pixel(170, 50).0[3], 255);
     }
 }

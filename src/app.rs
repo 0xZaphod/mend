@@ -1,6 +1,6 @@
 //! The editor window: open an image, paint over what should go, and the model fills it in.
 
-use crate::engine::{Backend, Device, Engine, SamPoint};
+use crate::engine::{Backend, BlurKind, Device, Engine, SamPoint};
 use crate::models::{self, Kind, ModelId};
 use anyhow::Result;
 use eframe::egui::{
@@ -76,6 +76,39 @@ struct Settings {
     export: ExportOptions,
     upscaler: ModelId,
     mask_export: MaskExportOptions,
+    /// Background blur strength, 1–100.
+    blur_strength: f32,
+    blur_type: BlurType,
+    /// Motion blur direction in degrees.
+    blur_angle: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum BlurType {
+    Gaussian,
+    Lens,
+    Motion,
+    Zoom,
+}
+
+impl BlurType {
+    const ALL: [BlurType; 4] = [BlurType::Gaussian, BlurType::Lens, BlurType::Motion, BlurType::Zoom];
+    fn label(self) -> &'static str {
+        match self {
+            BlurType::Gaussian => "Gaussian",
+            BlurType::Lens => "Lens",
+            BlurType::Motion => "Motion",
+            BlurType::Zoom => "Zoom",
+        }
+    }
+    fn hint(self) -> &'static str {
+        match self {
+            BlurType::Gaussian => "Smooth, even blur",
+            BlurType::Lens => "Like a wide aperture: bright spots become discs (bokeh)",
+            BlurType::Motion => "Streaks in one direction",
+            BlurType::Zoom => "Streaks radiating from the subject",
+        }
+    }
 }
 
 impl Default for Settings {
@@ -90,6 +123,9 @@ impl Default for Settings {
             export: ExportOptions::default(),
             upscaler: ModelId::EsrganFast,
             mask_export: MaskExportOptions::default(),
+            blur_strength: 30.0,
+            blur_type: BlurType::Lens,
+            blur_angle: 0.0,
         }
     }
 }
@@ -128,13 +164,14 @@ enum Action {
     Cutout,
     ExportMask,
     Upscale(u32),
+    BlurBackground,
 }
 
 impl Action {
     fn model(self, s: &Settings) -> ModelId {
         match self {
             Action::Select => ModelId::Sam,
-            Action::Cutout | Action::ExportMask => ModelId::BiRefNet,
+            Action::Cutout | Action::ExportMask | Action::BlurBackground => ModelId::BiRefNet,
             Action::Upscale(_) => s.upscaler,
         }
     }
@@ -208,11 +245,14 @@ impl Default for ExportOptions {
 
 enum Job {
     Load(ModelId, Device),
-    Inpaint { image: RgbaImage, mask: GrayImage, model: ModelId, device: Device },
+    Inpaint { image: RgbaImage, mask: GrayImage, model: ModelId, generation: u64, device: Device },
     /// `image` is only sent when the worker hasn't embedded this `generation` yet.
-    Select { image: Option<RgbaImage>, generation: u64, points: Vec<SamPoint>, device: Device },
+    /// `busy`: this job set the busy indicator and must clear it.
+    Select { image: Option<RgbaImage>, generation: u64, points: Vec<SamPoint>, busy: bool, device: Device },
     Matte { image: RgbaImage, generation: u64, purpose: MattePurpose, device: Device },
-    Upscale { image: RgbaImage, model: ModelId, factor: u32, device: Device },
+    Upscale { image: RgbaImage, model: ModelId, factor: u32, generation: u64, device: Device },
+    /// Blur behind the subject; `matte` is reused when already known for this image.
+    Blur { image: RgbaImage, matte: Option<GrayImage>, generation: u64, kind: BlurKind, strength: f32, replace: bool, device: Device },
 }
 
 /// What a background-removal matte is for once it arrives.
@@ -228,33 +268,39 @@ type JobResult<T> = Result<T, String>;
 
 enum Event {
     Loaded(ModelId, JobResult<Backend>),
-    Inpainted(JobResult<(RgbaImage, Backend, Duration)>),
+    Inpainted { generation: u64, result: JobResult<(RgbaImage, Backend, Duration)> },
     /// `None` mask: only the image was encoded (no points yet).
-    Selected { generation: u64, points: usize, result: JobResult<(Option<GrayImage>, Backend)> },
+    Selected { generation: u64, points: usize, busy: bool, result: JobResult<(Option<GrayImage>, Backend)> },
     Matted { generation: u64, purpose: MattePurpose, result: JobResult<(GrayImage, Backend, Duration)> },
-    Upscaled(JobResult<(RgbaImage, Backend, Duration)>),
+    Upscaled { generation: u64, result: JobResult<(RgbaImage, Backend, Duration)> },
+    /// The worker panicked; all job state must be reset.
+    WorkerFailed(String),
+    /// Result, the source it was made from and its matte (to re-blur at another strength).
+    Blurred { generation: u64, replace: bool, result: JobResult<(RgbaImage, RgbaImage, GrayImage, Option<Backend>, Duration)> },
     /// Progress of a long job, 0..1.
     JobProgress(f32),
     Progress(ModelId, f32),
     Downloaded(ModelId, JobResult<()>),
 }
 
-fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> Sender<Job> {
+fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> (Sender<Job>, std::thread::JoinHandle<()>) {
     let (jtx, jrx) = channel::<Job>();
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("mend-inference".into())
         .spawn(move || {
             let mut engine: Option<Engine> = None;
             for job in jrx {
                 let t = Instant::now();
-                let ev = match job {
+                let run = std::panic::AssertUnwindSafe(|| match job {
                     Job::Load(m, d) => Event::Loaded(m, with_engine(&mut engine, d, |e| e.load(m))),
-                    Job::Inpaint { image, mask, model, device } => Event::Inpainted(with_engine(&mut engine, device, |e| {
-                        e.inpaint(&image, &mask, model).map(|(img, b)| (img, b, t.elapsed()))
-                    })),
-                    Job::Select { image, generation, points, device } => Event::Selected {
+                    Job::Inpaint { image, mask, model, generation, device } => Event::Inpainted {
+                        generation,
+                        result: with_engine(&mut engine, device, |e| e.inpaint(&image, &mask, model).map(|(img, b)| (img, b, t.elapsed()))),
+                    },
+                    Job::Select { image, generation, points, busy, device } => Event::Selected {
                         generation,
                         points: points.len(),
+                        busy,
                         result: with_engine(&mut engine, device, |e| {
                             let b = match &image {
                                 Some(img) => e.sam_embed(img, generation)?,
@@ -269,10 +315,10 @@ fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> Sender<Job> {
                         purpose,
                         result: with_engine(&mut engine, device, |e| e.matte(&image).map(|(m, b)| (m, b, t.elapsed()))),
                     },
-                    Job::Upscale { image, model, factor, device } => {
+                    Job::Upscale { image, model, factor, generation, device } => {
                         let (ptx, pctx) = (tx.clone(), ctx.clone());
                         let mut last = Instant::now();
-                        Event::Upscaled(with_engine(&mut engine, device, |e| {
+                        let result = with_engine(&mut engine, device, |e| {
                             e.upscale(&image, model, factor, |p| {
                                 if last.elapsed() > Duration::from_millis(100) {
                                     last = Instant::now();
@@ -281,15 +327,41 @@ fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> Sender<Job> {
                                 }
                             })
                             .map(|(img, b)| (img, b, t.elapsed()))
-                        }))
+                        });
+                        Event::Upscaled { generation, result }
+                    }
+                    Job::Blur { image, matte, generation, kind, strength, replace, device } => Event::Blurred {
+                        generation,
+                        replace,
+                        result: with_engine(&mut engine, device, |e| {
+                            let (matte, backend) = match matte {
+                                Some(m) => (m, None),
+                                None => {
+                                    let (m, b) = e.matte(&image)?;
+                                    (m, Some(b))
+                                }
+                            };
+                            let out = crate::engine::blur_background(&image, &matte, kind, strength);
+                            Ok((out, image, matte, backend, t.elapsed()))
+                        }),
+                    },
+                });
+                let ev = match std::panic::catch_unwind(run) {
+                    Ok(ev) => ev,
+                    Err(p) => {
+                        // Rebuild the engine next time; its state may be inconsistent.
+                        engine = None;
+                        let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+                        Event::WorkerFailed(msg.unwrap_or_else(|| "unknown error".into()))
                     }
                 };
                 let _ = tx.send(ev);
                 ctx.request_repaint();
             }
+            // Channel closed (app exiting): `engine` drops here, before main returns.
         })
         .expect("spawn worker");
-    jtx
+    (jtx, handle)
 }
 
 fn with_engine<T>(slot: &mut Option<Engine>, device: Device, f: impl FnOnce(&mut Engine) -> Result<T>) -> JobResult<T> {
@@ -318,8 +390,13 @@ struct Doc {
     points: Vec<SamPoint>,
     /// Most recent background-removal matte and the generation it belongs to.
     matte: Option<(u64, GrayImage)>,
-    /// Display texture scale relative to image pixels (1.0 unless the image exceeds MAX_TEX).
+    /// After a background blur: (generation of the blurred result, unblurred source, matte),
+    /// so changing the strength re-renders from the source instead of compounding.
+    blur_source: Option<(u64, RgbaImage, GrayImage)>,
+    /// Display texture scale relative to image pixels (1.0 unless the image exceeds max_tex).
     tex_scale: f32,
+    /// Largest texture side we upload: MAX_TEX or the GPU's limit if smaller.
+    max_tex: u32,
     tex: TextureHandle,
     orig_tex: Option<TextureHandle>,
     mask_tex: TextureHandle,
@@ -328,14 +405,22 @@ struct Doc {
     dirty: bool,
 }
 
-fn tex_scale_for(w: u32, h: u32) -> f32 {
-    (MAX_TEX as f32 / w.max(h) as f32).min(1.0)
+/// Image versions are unique across all opened images, so caches keyed by version
+/// (SAM embeddings, mattes) can never be confused between two documents.
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn tex_scale_for(w: u32, h: u32, max_side: u32) -> f32 {
+    (max_side as f32 / w.max(h) as f32).min(1.0)
 }
 
 impl Doc {
     fn new(ctx: &egui::Context, path: PathBuf, image: RgbaImage) -> Self {
         let (w, h) = image.dimensions();
-        let tex_scale = tex_scale_for(w, h);
+        let max_tex = (ctx.input(|i| i.max_texture_side) as u32).clamp(256, MAX_TEX);
+        let tex_scale = tex_scale_for(w, h, max_tex);
         let tex = ctx.load_texture("image", to_color_image(&image, tex_scale), TextureOptions::LINEAR);
         let [tw, th] = tex.resolution();
         let mask_tex = ctx.load_texture("mask", ColorImage::filled([tw, th], Color32::TRANSPARENT), TextureOptions::LINEAR);
@@ -343,14 +428,16 @@ impl Doc {
             path,
             save_path: None,
             original: image.clone(),
-            generation: 0,
+            generation: next_generation(),
             mask: GrayImage::new(w, h),
             mask_empty: true,
             selection: None,
             points: Vec::new(),
             matte: None,
+            blur_source: None,
             image,
             tex_scale,
+            max_tex,
             tex,
             orig_tex: None,
             mask_tex,
@@ -373,12 +460,12 @@ impl Doc {
         // The mask always matches the image being replaced.
         let resized = img.dimensions() != self.mask.dimensions();
         self.image = img;
-        self.generation += 1;
+        self.generation = next_generation();
         self.points.clear();
         self.selection = None;
         let (w, h) = self.image.dimensions();
         if resized {
-            self.tex_scale = tex_scale_for(w, h);
+            self.tex_scale = tex_scale_for(w, h, self.max_tex);
             self.mask = GrayImage::new(w, h);
             self.orig_tex = None;
         } else {
@@ -398,6 +485,13 @@ impl Doc {
         while self.undo.len() > limit {
             self.undo.remove(0);
         }
+        self.redo.clear();
+        self.set_image(img);
+        self.dirty = true;
+    }
+
+    /// Replaces the image without a new undo step (re-rendering the last edit).
+    fn replace(&mut self, img: RgbaImage) {
         self.redo.clear();
         self.set_image(img);
         self.dirty = true;
@@ -626,6 +720,9 @@ struct MendApp {
     doc: Option<Doc>,
     view: View,
     jobs: Sender<Job>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    /// Jobs that set the busy indicator and haven't reported back yet.
+    busy_jobs: u32,
     events: Receiver<Event>,
     events_tx: Sender<Event>,
     busy: Option<String>,
@@ -639,6 +736,7 @@ struct MendApp {
     export_open: bool,
     mask_export_open: bool,
     models_open: bool,
+    blur_open: bool,
     tool: Tool,
     /// Action waiting for its model download.
     pending: Option<Action>,
@@ -659,13 +757,15 @@ impl MendApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let s: Settings = cc.storage.and_then(|st| eframe::get_value(st, eframe::APP_KEY)).unwrap_or_default();
         let (etx, erx) = channel();
-        let jobs = spawn_worker(cc.egui_ctx.clone(), etx.clone());
+        let (jobs, worker) = spawn_worker(cc.egui_ctx.clone(), etx.clone());
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let mut app = Self {
             s,
             doc: None,
             view: View { zoom: 1.0, pan: Vec2::ZERO, fit: true, center: false },
             jobs,
+            worker: Some(worker),
+            busy_jobs: 0,
             events: erx,
             events_tx: etx,
             busy: None,
@@ -679,6 +779,7 @@ impl MendApp {
             export_open: false,
             mask_export_open: false,
             models_open: false,
+            blur_open: false,
             tool: Tool::Brush,
             pending: None,
             sam_generation: None,
@@ -695,10 +796,23 @@ impl MendApp {
         app
     }
 
+    /// Shows the busy indicator for a job that will report back with `end_busy`.
+    fn start_busy(&mut self, text: impl Into<String>) {
+        self.busy = Some(text.into());
+        self.busy_jobs += 1;
+    }
+
+    fn end_busy(&mut self) {
+        self.busy_jobs = self.busy_jobs.saturating_sub(1);
+        if self.busy_jobs == 0 {
+            self.busy = None;
+        }
+    }
+
     /// Loads the selected model in the background so the first erase is quick.
     fn warm_up(&mut self) {
         if models::is_downloaded(self.s.model) && self.busy.is_none() {
-            self.busy = Some(format!("Loading {}…", self.s.model.info().name));
+            self.start_busy(format!("Loading {}…", self.s.model.info().name));
             let _ = self.jobs.send(Job::Load(self.s.model, self.s.device));
         }
     }
@@ -868,26 +982,25 @@ impl MendApp {
             self.error = Some(format!("{} isn't downloaded yet; use the Download button.", self.s.model.info().name));
             return;
         }
-        self.busy = Some(format!("Removing with {}…", self.s.model.info().name));
+        let job = Job::Inpaint { image: doc.image.clone(), mask: doc.inpaint_mask(), model: self.s.model, generation: doc.generation, device: self.s.device };
+        self.start_busy(format!("Removing with {}…", self.s.model.info().name));
         self.image_job = true;
-        let _ = self.jobs.send(Job::Inpaint {
-            image: doc.image.clone(),
-            mask: doc.inpaint_mask(),
-            model: self.s.model,
-            device: self.s.device,
-        });
+        let _ = self.jobs.send(job);
     }
 
     /// Runs `action` now, or downloads its model first and runs it afterwards.
     fn request(&mut self, ctx: &egui::Context, action: Action) {
         let id = action.model(&self.s);
         if !models::is_downloaded(id) {
-            if self.downloading.is_some() {
-                self.error = Some("Another model is downloading; try again when it finishes.".into());
-                return;
+            match self.downloading {
+                // Already downloading this model: run the latest request when it's done.
+                Some((d, _)) if d == id => self.pending = Some(action),
+                Some(_) => self.error = Some("Another model is downloading; try again when it finishes.".into()),
+                None => {
+                    self.pending = Some(action);
+                    self.start_download(ctx, id);
+                }
             }
-            self.pending = Some(action);
-            self.start_download(ctx, id);
             return;
         }
         if self.busy.is_some() {
@@ -895,50 +1008,71 @@ impl MendApp {
         }
         let Some(doc) = &self.doc else { return };
         let device = self.s.device;
-        match action {
+        let generation = doc.generation;
+        let (job, busy_text): (Job, Option<String>) = match action {
             Action::Select => {
                 if doc.points.is_empty() {
                     return;
                 }
                 // Only ship the image when the worker hasn't encoded this version yet.
-                let image = (self.sam_generation != Some(doc.generation)).then(|| doc.image.clone());
-                if image.is_some() {
-                    self.busy = Some("Analysing image…".into());
-                }
+                let image = (self.sam_generation != Some(generation)).then(|| doc.image.clone());
+                let busy = image.is_some();
                 self.select_in_flight += 1;
-                let _ = self.jobs.send(Job::Select { image, generation: doc.generation, points: doc.points.clone(), device });
+                (Job::Select { image, generation, points: doc.points.clone(), busy, device }, busy.then(|| "Analysing image…".into()))
             }
             Action::Cutout | Action::ExportMask => {
                 let purpose = if action == Action::Cutout { MattePurpose::Cutout } else { MattePurpose::ExportMask };
-                if purpose == MattePurpose::ExportMask
-                    && let Some((g, _)) = &doc.matte
-                    && *g == doc.generation
-                {
+                if purpose == MattePurpose::ExportMask && doc.matte.as_ref().is_some_and(|(g, _)| *g == generation) {
                     self.write_mask_dialog();
                     return;
                 }
-                self.busy = Some("Finding the subject…".into());
                 self.image_job = true;
-                let _ = self.jobs.send(Job::Matte { image: doc.image.clone(), generation: doc.generation, purpose, device });
+                (Job::Matte { image: doc.image.clone(), generation, purpose, device }, Some("Finding the subject…".into()))
+            }
+            Action::BlurBackground => {
+                let strength = self.s.blur_strength;
+                let kind = match self.s.blur_type {
+                    BlurType::Gaussian => BlurKind::Gaussian,
+                    BlurType::Lens => BlurKind::Lens,
+                    BlurType::Motion => BlurKind::Motion { angle: self.s.blur_angle },
+                    BlurType::Zoom => BlurKind::Zoom,
+                };
+                let (job, text) = match &doc.blur_source {
+                    // The current image is our blur result: re-blur its source.
+                    Some((g, src, m)) if *g == generation => (
+                        Job::Blur { image: src.clone(), matte: Some(m.clone()), generation, kind, strength, replace: true, device },
+                        "Blurring…",
+                    ),
+                    _ => {
+                        let matte = doc.matte.as_ref().filter(|(g, _)| *g == generation).map(|(_, m)| m.clone());
+                        let text = if matte.is_none() { "Finding the subject…" } else { "Blurring…" };
+                        (Job::Blur { image: doc.image.clone(), matte, generation, kind, strength, replace: false, device }, text)
+                    }
+                };
+                self.image_job = true;
+                (job, Some(text.into()))
             }
             Action::Upscale(factor) => {
                 let (w, h) = doc.image.dimensions();
-                let out = w as u64 * h as u64 * (factor * factor) as u64;
-                if out > MAX_UPSCALE_PIXELS {
+                // The model always produces 4× (2× is downsampled from it), so that's the peak.
+                let peak = w as u64 * h as u64 * 16;
+                if peak > MAX_UPSCALE_PIXELS {
                     self.error = Some(format!(
-                        "{}× would make a {}×{} image ({} megapixels), too large to edit. Try 2×, or downscale first.",
-                        factor,
-                        w * factor,
-                        h * factor,
-                        out / 1_000_000
+                        "This image is too large to upscale ({}×{} would need a {} megapixel intermediate). Downscale it first.",
+                        w,
+                        h,
+                        peak / 1_000_000
                     ));
                     return;
                 }
-                self.busy = Some(format!("Upscaling {factor}×…"));
                 self.image_job = true;
-                let _ = self.jobs.send(Job::Upscale { image: doc.image.clone(), model: self.s.upscaler, factor, device });
+                (Job::Upscale { image: doc.image.clone(), model: self.s.upscaler, factor, generation, device }, Some(format!("Upscaling {factor}×…")))
             }
+        };
+        if let Some(t) = busy_text {
+            self.start_busy(t);
         }
+        let _ = self.jobs.send(job);
     }
 
     fn start_download(&mut self, ctx: &egui::Context, id: ModelId) {
@@ -963,6 +1097,10 @@ impl MendApp {
     }
 
     fn undo(&mut self) {
+        // A running edit would land on top of whatever undo restored.
+        if self.image_job {
+            return;
+        }
         let color = mask_color32(self.s.mask_color);
         let Some(doc) = &mut self.doc else { return };
         if !doc.points.is_empty() && self.tool == Tool::Select {
@@ -982,6 +1120,9 @@ impl MendApp {
     }
 
     fn redo(&mut self) {
+        if self.image_job {
+            return;
+        }
         if let Some(doc) = &mut self.doc
             && doc.redo()
         {
@@ -1004,16 +1145,17 @@ impl MendApp {
         while let Ok(ev) = self.events.try_recv() {
             match ev {
                 Event::Loaded(m, r) => {
-                    self.busy = None;
+                    self.end_busy();
                     match r {
                         Ok(b) => self.backend = Some((m, b)),
                         Err(e) => self.error = Some(e),
                     }
                 }
-                Event::Inpainted(r) => {
-                    self.busy = None;
+                Event::Inpainted { generation, result } => {
+                    self.end_busy();
                     self.image_job = false;
-                    match r {
+                    match result {
+                        Ok(_) if self.doc.as_ref().is_none_or(|d| d.generation != generation) => {}
                         Ok((img, b, took)) => {
                             self.backend = Some((self.s.model, b));
                             self.commit_result(img, format!("Removed in {:.2}s on {}", took.as_secs_f32(), b.label()));
@@ -1021,9 +1163,11 @@ impl MendApp {
                         Err(e) => self.error = Some(e),
                     }
                 }
-                Event::Selected { generation, points, result } => {
+                Event::Selected { generation, points, busy, result } => {
                     self.select_in_flight = self.select_in_flight.saturating_sub(1);
-                    self.busy = None;
+                    if busy {
+                        self.end_busy();
+                    }
                     match result {
                         Ok((mask, b)) => {
                             self.sam_generation = Some(generation);
@@ -1047,11 +1191,23 @@ impl MendApp {
                                 self.request(ctx, Action::Select);
                             }
                         }
-                        Err(e) => self.error = Some(e),
+                        Err(e) => {
+                            // The worker no longer has this image's analysis (e.g. after a
+                            // device change): forget ours and retry once with the image.
+                            self.sam_generation = None;
+                            let retry = e.contains(crate::engine::SAM_CACHE_MISS)
+                                && self.select_in_flight == 0
+                                && self.doc.as_ref().is_some_and(|d| d.generation == generation && !d.points.is_empty());
+                            if retry {
+                                self.request(ctx, Action::Select);
+                            } else {
+                                self.error = Some(e);
+                            }
+                        }
                     }
                 }
                 Event::Matted { generation, purpose, result } => {
-                    self.busy = None;
+                    self.end_busy();
                     self.image_job = false;
                     match result {
                         Ok((matte, b, took)) => {
@@ -1078,10 +1234,11 @@ impl MendApp {
                         Err(e) => self.error = Some(e),
                     }
                 }
-                Event::Upscaled(r) => {
-                    self.busy = None;
+                Event::Upscaled { generation, result } => {
+                    self.end_busy();
                     self.image_job = false;
-                    match r {
+                    match result {
+                        Ok(_) if self.doc.as_ref().is_none_or(|d| d.generation != generation) => {}
                         Ok((img, b, took)) => {
                             self.backend = Some((self.s.upscaler, b));
                             let note = format!("Upscaled to {}×{} in {:.1}s on {}", img.width(), img.height(), took.as_secs_f32(), b.label());
@@ -1089,6 +1246,40 @@ impl MendApp {
                         }
                         Err(e) => self.error = Some(e),
                     }
+                }
+                Event::Blurred { generation, replace, result } => {
+                    self.end_busy();
+                    self.image_job = false;
+                    match result {
+                        Ok((img, source, matte, backend, took)) => {
+                            if let Some(b) = backend {
+                                self.backend = Some((ModelId::BiRefNet, b));
+                            }
+                            let Some(doc) = &mut self.doc else { continue };
+                            if doc.generation != generation {
+                                continue;
+                            }
+                            let note = format!("{} blur (strength {:.0}) in {:.2}s", self.s.blur_type.label(), self.s.blur_strength, took.as_secs_f32());
+                            if replace {
+                                doc.replace(img);
+                                self.status = note;
+                            } else {
+                                self.commit_result(img, note);
+                            }
+                            if let Some(doc) = &mut self.doc {
+                                doc.blur_source = Some((doc.generation, source, matte));
+                            }
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                Event::WorkerFailed(msg) => {
+                    self.busy = None;
+                    self.busy_jobs = 0;
+                    self.image_job = false;
+                    self.select_in_flight = 0;
+                    self.sam_generation = None;
+                    self.error = Some(format!("Processing failed unexpectedly: {msg}"));
                 }
                 Event::JobProgress(p) => {
                     if let Some(b) = &mut self.busy {
@@ -1298,6 +1489,19 @@ impl MendApp {
     }
 }
 
+impl Drop for MendApp {
+    /// Stop the inference worker and wait for it, so ONNX Runtime and the GPU device are
+    /// torn down before the process exits (racing them with exit() can crash).
+    fn drop(&mut self) {
+        crate::engine::CANCEL.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (closed, _) = channel();
+        drop(std::mem::replace(&mut self.jobs, closed));
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
 impl eframe::App for MendApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         #[cfg(feature = "selftest")]
@@ -1339,6 +1543,7 @@ impl eframe::App for MendApp {
         self.export_window(&ctx);
         self.mask_export_window(&ctx);
         self.models_window(&ctx);
+        self.blur_window(&ctx);
         self.error_window(&ctx);
         if self.busy.is_some() || self.downloading.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -1375,9 +1580,10 @@ impl MendApp {
             && self.sam_generation != Some(doc.generation)
             && self.busy.is_none()
         {
-            self.busy = Some("Analysing image…".into());
+            let job = Job::Select { image: Some(doc.image.clone()), generation: doc.generation, points: Vec::new(), busy: true, device: self.s.device };
+            self.start_busy("Analysing image…");
             self.select_in_flight += 1;
-            let _ = self.jobs.send(Job::Select { image: Some(doc.image.clone()), generation: doc.generation, points: Vec::new(), device: self.s.device });
+            let _ = self.jobs.send(job);
         }
     }
 
@@ -1461,6 +1667,10 @@ impl MendApp {
                     self.request(&ctx, Action::Cutout);
                     ui.close();
                 }
+                if ui.button(format!("Blur background…{}", dl(ModelId::BiRefNet))).clicked() {
+                    self.blur_open = true;
+                    ui.close();
+                }
                 ui.separator();
                 let up = self.s.upscaler;
                 if ui.button(format!("Upscale 2×{}", dl(up))).clicked() {
@@ -1503,6 +1713,59 @@ impl MendApp {
                 self.models_open = !self.models_open;
             }
         });
+    }
+
+    fn blur_window(&mut self, ctx: &egui::Context) {
+        if !self.blur_open {
+            return;
+        }
+        let applied = self.doc.as_ref().is_some_and(|d| d.blur_source.as_ref().is_some_and(|(g, _, _)| *g == d.generation));
+        let mut open = true;
+        let mut apply = false;
+        egui::Window::new("Blur background")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::RIGHT_TOP, vec2(-16.0, 56.0))
+            .show(ctx, |ui| {
+                let before = self.s.blur_type;
+                ui.horizontal(|ui| {
+                    for t in BlurType::ALL {
+                        ui.selectable_value(&mut self.s.blur_type, t, t.label()).on_hover_text(t.hint());
+                    }
+                });
+                let mut changed = self.s.blur_type != before;
+                let release = |r: &egui::Response| r.drag_stopped() || (r.changed() && !r.dragged());
+                let r = ui.add(egui::Slider::new(&mut self.s.blur_strength, 1.0..=100.0).fixed_decimals(0).text("Strength"));
+                changed |= release(&r);
+                if self.s.blur_type == BlurType::Motion {
+                    let r = ui.add(egui::Slider::new(&mut self.s.blur_angle, -90.0..=90.0).fixed_decimals(0).suffix("°").text("Angle"));
+                    changed |= release(&r);
+                }
+                // Once applied, re-render whenever a setting is changed.
+                if applied && changed {
+                    apply = true;
+                }
+                ui.weak("Keeps the subject sharp and blurs the rest.\nStrength scales with image size.");
+                ui.horizontal(|ui| {
+                    let busy = self.busy.is_some();
+                    if ui.add_enabled(!busy, egui::Button::new(if applied { "Re-apply" } else { "Apply" })).clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        self.blur_open = false;
+                    }
+                });
+                if applied {
+                    ui.weak("Ctrl+Z returns to the unblurred image.");
+                }
+            });
+        if !open {
+            self.blur_open = false;
+        }
+        if apply && self.busy.is_none() {
+            self.request(ctx, Action::BlurBackground);
+        }
     }
 
     /// Every model grouped by what it does: which one is used, download state, licence.
@@ -2044,9 +2307,32 @@ mod selftest {
             8 if idle && frame > 10 => {
                 info(app, "upscaled");
                 shot(ctx, out.join("t4-upscaled.png"));
+                // Back to the original scene (disc on bricks) for the blur.
+                app.undo();
+                app.undo();
                 next(app);
             }
-            9 if frame > 10 => ctx.send_viewport_cmd(ViewportCommand::Close),
+            9 if idle && frame > 5 => {
+                app.s.blur_type = BlurType::Lens;
+                app.s.blur_strength = 40.0;
+                app.request(ctx, Action::BlurBackground);
+                next(app);
+            }
+            10 if idle && frame > 10 => {
+                info(app, "lens blur");
+                shot(ctx, out.join("t5-lens.png"));
+                // Changing the type re-renders from the source (replace, no new undo step).
+                app.s.blur_type = BlurType::Motion;
+                app.s.blur_angle = 20.0;
+                app.request(ctx, Action::BlurBackground);
+                next(app);
+            }
+            11 if idle && frame > 10 => {
+                info(app, "motion blur");
+                shot(ctx, out.join("t6-motion.png"));
+                next(app);
+            }
+            12 if frame > 10 => ctx.send_viewport_cmd(ViewportCommand::Close),
             _ => {}
         }
     }

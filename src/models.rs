@@ -252,7 +252,7 @@ impl Kind {
         match self {
             Kind::Inpaint => "Object removal",
             Kind::Segment => "Click to select (Select tool)",
-            Kind::Matte => "Background removal (Image menu)",
+            Kind::Matte => "Background removal and blur (Image menu)",
             Kind::Upscale => "Upscaling (Image menu)",
         }
     }
@@ -277,8 +277,9 @@ pub fn download(id: ModelId, mut progress: impl FnMut(u64, u64)) -> Result<()> {
         if !present {
             fetch(d, &dest, |n| progress(base + n, total))?;
             if !d.unzip.is_empty() {
-                extract(&dest, d.unzip, &dir)?;
+                let r = extract(&dest, d.unzip, &dir);
                 let _ = std::fs::remove_file(&dest);
+                r?;
                 std::fs::write(done_marker(id, d), d.sha256)?;
             }
         }
@@ -290,7 +291,14 @@ pub fn download(id: ModelId, mut progress: impl FnMut(u64, u64)) -> Result<()> {
 
 fn fetch(d: &Download, dest: &Path, mut progress: impl FnMut(u64)) -> Result<()> {
     let tmp = dest.with_extension("part");
-    let resp = ureq::get(d.url).call().with_context(|| format!("requesting {}", d.url))?;
+    // Timeouts so a stalled connection fails instead of hanging the download forever.
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(30)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
+        .timeout_recv_body(Some(std::time::Duration::from_secs(60 * 60)))
+        .build()
+        .into();
+    let resp = agent.get(d.url).call().with_context(|| format!("requesting {}", d.url))?;
     let mut reader = resp.into_body().into_reader();
     let mut file = std::fs::File::create(&tmp).context("creating temp file")?;
     let mut hasher = sha256::Hasher::default();

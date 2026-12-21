@@ -18,6 +18,7 @@ USAGE:
   mend inpaint IMAGE MASK OUTPUT [--model lama|migan]
   mend segment IMAGE OUT_MASK.png X,Y [-X,Y ...]   select the object at X,Y (-X,Y excludes)
   mend remove-bg IMAGE OUTPUT.png [--mask OUT_MASK.png]
+  mend blur-bg IMAGE OUTPUT [--type gaussian|lens|motion|zoom] [--strength 1-100] [--angle DEG]
   mend upscale IMAGE OUTPUT [--scale 2|4] [--model fast|quality]
   mend download [lama|migan|sam|birefnet|fast|quality]
 
@@ -36,6 +37,7 @@ fn main() -> Result<()> {
         Some("segment") => cli_segment(&args[1..]),
         Some("remove-bg") => cli_remove_bg(&args[1..]),
         Some("upscale") => cli_upscale(&args[1..]),
+        Some("blur-bg") => cli_blur_bg(&args[1..]),
         Some("download") => cli_download(&args[1..]),
         _ => app::run(args.first().map(Into::into)),
     }
@@ -113,6 +115,20 @@ fn cli_remove_bg(args: &[String]) -> Result<()> {
         save_mask(&matte, m)?;
     }
     let out = app::apply_matte(&img, &matte);
+    app::save_image(&out, Path::new(output), &app::ExportOptions::default())
+}
+
+fn cli_blur_bg(args: &[String]) -> Result<()> {
+    let [input, output] = positional(args)[..] else { bail!("{USAGE}") };
+    let strength: f32 = flag(args, "--strength").unwrap_or("30").parse().context("--strength must be a number")?;
+    let angle: f32 = flag(args, "--angle").unwrap_or("0").parse().context("--angle must be a number")?;
+    let kind = engine::BlurKind::from_name(flag(args, "--type").unwrap_or("lens"), angle).context("unknown --type")?;
+    let img = open_rgba(input)?;
+    let mut engine = engine_for(args, ModelId::BiRefNet)?;
+    let t = std::time::Instant::now();
+    let (matte, _) = engine.matte(&img)?;
+    let out = engine::blur_background(&img, &matte, kind, strength);
+    eprintln!("blurred in {:.1?}", t.elapsed());
     app::save_image(&out, Path::new(output), &app::ExportOptions::default())
 }
 

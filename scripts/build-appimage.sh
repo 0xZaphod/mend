@@ -41,6 +41,11 @@ chmod 0755 "$APPDIR/AppRun"
 chmod -R a+rX "$APPDIR"
 
 mkdir -p dist
+# Build to a temp file and rename it into place: overwriting the file in place would
+# crash (SIGBUS) any copy of the AppImage that is currently running from it.
+TMP_OUT="$OUT.tmp"
+rm -f "$TMP_OUT"
 # --appimage-extract-and-run: works without FUSE (containers, CI).
-ARCH="$ARCH" "$AIT" --appimage-extract-and-run "$APPDIR" "$OUT"
+ARCH="$ARCH" "$AIT" --appimage-extract-and-run "$APPDIR" "$TMP_OUT"
+mv -f "$TMP_OUT" "$OUT"
 echo "Built $OUT"
