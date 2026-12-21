@@ -52,7 +52,7 @@ files = { "target/release/libwebgpu_dawn.so" = "usr/lib/mend/libwebgpu_dawn.so" 
 
 [package.metadata.packager.macos]
 frameworks = ["target/release/libwebgpu_dawn.dylib"]
-minimum-system-version = "13.0"
+minimum-system-version = "13.4"
 
 [package.metadata.packager.nsis]
 installer-mode = "currentUser"

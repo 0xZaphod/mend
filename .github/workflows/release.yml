@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+env:
+  # ONNX Runtime's prebuilt macOS library targets 13.4.
+  MACOSX_DEPLOYMENT_TARGET: "13.4"
+
 jobs:
   package:
     strategy:
