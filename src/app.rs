@@ -23,7 +23,8 @@ const MAX_UPSCALE_PIXELS: u64 = 200_000_000;
 const DEFAULT_MASK_COLOR: [u8; 4] = [130, 70, 230, 150];
 
 pub fn run(initial: Option<PathBuf>) -> Result<()> {
-    let options = eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Mend")
             .with_app_id("mend")
@@ -33,6 +34,16 @@ pub fn run(initial: Option<PathBuf>) -> Result<()> {
             .with_icon(app_icon()),
         ..Default::default()
     };
+    // winit 0.30 only delivers dropped files on X11, Windows and macOS, so on Linux run
+    // through XWayland when it's available. MEND_WAYLAND=1 opts back into native Wayland
+    // (sharper on fractional scaling, but no drag and drop).
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("MEND_WAYLAND").is_none() && std::env::var_os("DISPLAY").is_some() {
+        options.event_loop_builder = Some(Box::new(|b| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            b.with_x11();
+        }));
+    }
     eframe::run_native(
         "Mend",
         options,
@@ -700,6 +711,11 @@ impl MendApp {
     }
 
     fn open(&mut self, ctx: &egui::Context, path: &Path) {
+        // A running job's result would otherwise land on the newly opened image.
+        if self.busy.is_some() || self.select_in_flight > 0 {
+            self.error = Some("Wait for the current task to finish, then open the image again.".into());
+            return;
+        }
         match image::open(path) {
             Ok(img) => {
                 self.doc = Some(Doc::new(ctx, path.to_path_buf(), img.to_rgba8()));
@@ -1693,6 +1709,11 @@ impl MendApp {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
 
+        if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+            painter.rect_stroke(rect.shrink(12.0), 12.0, Stroke::new(3.0, Color32::from_gray(200)), egui::StrokeKind::Inside);
+            painter.text(rect.center(), Align2::CENTER_CENTER, "Drop to open", egui::FontId::proportional(28.0), Color32::WHITE);
+        }
         if let Some(b) = &self.busy {
             painter.rect_filled(img_rect.intersect(rect), 0.0, Color32::from_black_alpha(90));
             let c = rect.center();
