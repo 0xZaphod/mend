@@ -1,24 +1,63 @@
 # Mend
 
-Remove unwanted objects from photos: paint over them and an inpainting model fills in the background.
+A desktop photo retoucher built on local AI models: remove objects, select subjects, remove or blur the background, and upscale. Runs on AMD, NVIDIA, Intel and Apple GPUs without CUDA or ROCm (ONNX Runtime with WebGPU: Vulkan, D3D12 or Metal), and falls back to the CPU.
 
-- **Models:** LaMa and MI-GAN (inpainting), SAM 2.1 tiny (click-to-select), BiRefNet lite (background removal), Depth Anything V2 small (depth-aware blur), Real-ESRGAN (4× upscaling). Each downloads on first use to `~/.local/share/mend/models` (or `MEND_MODELS_DIR`).
-- **Hardware:** ONNX Runtime with the WebGPU provider: Vulkan on Linux, D3D12 on Windows, Metal on macOS. Works on AMD, NVIDIA, Intel and Apple GPUs with no CUDA/ROCm install; falls back to CPU.
+## Features
+
+- **Remove objects:** paint over them, or click them with the Select tool; LaMa or MI-GAN fills in the background.
+- **Background:** remove it (transparent PNG/WebP), or blur it with a Gaussian, lens (bokeh), motion or zoom blur. The blur is depth-aware: it grows with distance from the focus, in front and behind, like a real lens.
+- **Upscale** 2× or 4× with Real-ESRGAN.
+- **Export mask…:** the subject or selection as a greyscale PNG, for use as a layer mask in other editors or as darktable's *external raster mask*.
+
+Models download on first use to `~/.local/share/mend/models` (`MEND_MODELS_DIR` overrides). **Models…** in the toolbar lists, downloads and deletes them.
+
+## Install
+
+Release builds (Linux AppImage and `.deb`, Windows installer, macOS `.dmg`) are attached to [Releases](https://github.com/0xZaphod/mend/releases). The Linux build needs glibc 2.38 or newer (Ubuntu 24.04+); macOS builds are for Apple Silicon.
 
 ## Use
 
-Open or drop an image, paint over what should go (or press `S` and click an object; Shift+click excludes, Enter removes), release the mouse. Scroll changes the brush size, Ctrl+scroll zooms, Space+drag (or right/middle-drag) pans, hold `C` to compare with the original, `Ctrl+Z` undoes. The mouse wheel over any slider fine-tunes it one step per notch. On Linux, Mend runs through XWayland so images can be dragged in; `MEND_WAYLAND=1` uses native Wayland instead (no drag and drop). The colour swatch next to the brush sets the overlay colour and opacity. Export… (`Ctrl+Shift+E`) picks PNG, JPEG (quality) or lossless WebP, output size and transparency handling; Save… (`Ctrl+S`) saves a new file with those settings and never overwrites silently.
+| Action | How |
+|---|---|
+| Open | Open…, or drop an image onto the window |
+| Paint a mask | Brush (`B`); remove on release, or Enter |
+| Select an object | Select (`S`), click; Shift+click excludes |
+| Brush size | Mouse wheel over the image, or `[` `]` |
+| Zoom / pan | Ctrl+wheel / Space+drag or right-drag |
+| Compare with original | Hold `C` |
+| Undo / redo | Ctrl+Z / Ctrl+Shift+Z |
+| Save / export settings | Ctrl+S (new file, never overwrites silently) / Ctrl+Shift+E |
 
-**Models…** (toolbar) lists every model by feature: choose the inpainting model and upscaler, download or delete models. The **Background** menu removes or blurs the background (Gaussian, lens, motion or zoom; depth-aware by default, so blur grows with distance from the focus like a real lens; rendered in linear light with highlight reconstruction and matching grain; applies as you move the sliders) and exports a greyscale mask PNG for darktable's *external raster mask* module. **Upscale** enlarges 2× or 4×.
+The mouse wheel over any slider adjusts it one step per notch. On Linux, Mend runs through XWayland so drag and drop works; set `MEND_WAYLAND=1` for native Wayland (no drag and drop).
 
-Headless: `mend inpaint | segment | remove-bg | blur-bg | upscale | download`; see `mend --help`.
+## Command line
+
+```sh
+mend inpaint photo.jpg mask.png out.png [--model lama|migan]
+mend segment photo.jpg mask.png X,Y [-X,Y ...]
+mend remove-bg photo.jpg out.png [--mask subject.png]
+mend blur-bg photo.jpg out.png [--type lens|gaussian|motion|zoom] [--strength N] [--depth]
+mend upscale photo.jpg out.png [--scale 2|4] [--model fast|quality]
+```
+
+All commands accept `--device auto|gpu|cpu`; `mend --help` lists every option.
+
+## Models
+
+| Feature | Model | Download | Licence |
+|---|---|---|---|
+| Object removal | LaMa / MI-GAN | 208 / 28 MB | Apache-2.0 / MIT |
+| Click to select | SAM 2.1 tiny | 149 MB | Apache-2.0 |
+| Background removal | BiRefNet lite | 115 MB | MIT |
+| Depth-aware blur | Depth Anything V2 small | 50 MB | Apache-2.0 |
+| Upscaling | Real-ESRGAN general / x4plus | 5 / 62 MB | BSD-3-Clause |
 
 ## Build
 
 ```sh
 cargo run --release
-./scripts/build-appimage.sh                # dist/Mend-<ver>-x86_64.AppImage
-cargo packager --release --formats deb     # or dmg (macOS), nsis (Windows)
+./scripts/build-appimage.sh                 # dist/Mend-<version>-x86_64.AppImage
+cargo packager --release --formats deb      # or dmg (macOS), nsis (Windows)
 ```
 
-`.github/workflows/release.yml` builds all three platforms; tagging `v*` attaches them to a release. The Linux build needs glibc ≥ 2.38 (Ubuntu 24.04+); macOS builds are Apple Silicon only.
+CI (`.github/workflows/release.yml`) builds all three platforms on every push; pushing a `v*` tag attaches the packages to a release.

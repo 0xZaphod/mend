@@ -352,7 +352,7 @@ struct BlurInputs {
 enum MattePurpose {
     /// Make the background transparent.
     Cutout,
-    /// Write it out as a mask file (for darktable etc.).
+    /// Write it out as a mask file for use in other editors.
     ExportMask,
 }
 
@@ -1468,7 +1468,7 @@ impl MendApp {
         }
     }
 
-    // ------------------------------------------------------------ mask export (darktable)
+    // ------------------------------------------------------------ mask export
 
     fn write_mask_dialog(&mut self) {
         let Some(doc) = &self.doc else { return };
@@ -1554,8 +1554,9 @@ impl MendApp {
                 });
                 ui.add_space(6.0);
                 ui.weak(
-                    "Greyscale PNG, white = masked. In darktable, load it with the \"external raster mask\" module; \
-                     it must have the raw file's sensor orientation, so rotate here if your photo was rotated.",
+                    "Greyscale PNG at image size, white = masked. Use it as a layer or selection mask in GIMP, \
+                     Krita, Photoshop or Affinity. For darktable, load it with the \"external raster mask\" module; \
+                     it expects the raw file's sensor orientation, so rotate here if the photo was rotated.",
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1841,7 +1842,7 @@ impl MendApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Export mask for darktable…").clicked() {
+                if ui.button("Export mask…").on_hover_text("Save the subject or selection as a greyscale mask for other editors").clicked() {
                     self.mask_export_open = true;
                     ui.close();
                 }

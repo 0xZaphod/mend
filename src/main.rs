@@ -21,11 +21,11 @@ USAGE:
   mend blur-bg IMAGE OUTPUT [--type gaussian|lens|motion|zoom] [--strength 1-100] [--angle DEG]
                [--depth [--dof 0-100] [--focus X,Y]]   blur by distance, like a real lens
   mend upscale IMAGE OUTPUT [--scale 2|4] [--model fast|quality]
-  mend download [lama|migan|sam|birefnet|fast|quality]
+  mend download [lama|migan|sam|birefnet|depth|fast|quality]
 
 All commands take --device auto|gpu|cpu. MASK is an image of the same size; white
-(or opaque) pixels are removed. Written masks are 8-bit greyscale PNGs, usable as a
-darktable external raster mask.";
+(or opaque) pixels are removed. Written masks are 8-bit greyscale PNGs (white =
+masked), usable as layer masks in other editors.";
 
 fn main() -> Result<()> {
     // Warnings (e.g. from the file dialog) go to stderr; RUST_LOG=info shows more.
