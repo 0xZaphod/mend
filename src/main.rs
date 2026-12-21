@@ -19,6 +19,7 @@ USAGE:
   mend segment IMAGE OUT_MASK.png X,Y [-X,Y ...]   select the object at X,Y (-X,Y excludes)
   mend remove-bg IMAGE OUTPUT.png [--mask OUT_MASK.png]
   mend blur-bg IMAGE OUTPUT [--type gaussian|lens|motion|zoom] [--strength 1-100] [--angle DEG]
+               [--depth [--dof 0-100] [--focus X,Y]]   blur by distance, like a real lens
   mend upscale IMAGE OUTPUT [--scale 2|4] [--model fast|quality]
   mend download [lama|migan|sam|birefnet|fast|quality]
 
@@ -123,11 +124,29 @@ fn cli_blur_bg(args: &[String]) -> Result<()> {
     let strength: f32 = flag(args, "--strength").unwrap_or("30").parse().context("--strength must be a number")?;
     let angle: f32 = flag(args, "--angle").unwrap_or("0").parse().context("--angle must be a number")?;
     let kind = engine::BlurKind::from_name(flag(args, "--type").unwrap_or("lens"), angle).context("unknown --type")?;
+    let use_depth = args.iter().any(|a| a == "--depth");
+    let dof: f32 = flag(args, "--dof").unwrap_or("25").parse().context("--dof must be a number")?;
+    let focus = match flag(args, "--focus") {
+        Some(f) => {
+            let (x, y) = f.split_once(',').context("--focus expects X,Y")?;
+            Some((x.parse()?, y.parse()?))
+        }
+        None => None,
+    };
     let img = open_rgba(input)?;
     let mut engine = engine_for(args, ModelId::BiRefNet)?;
     let t = std::time::Instant::now();
     let (matte, _) = engine.matte(&img)?;
-    let out = engine::blur_background(&img, &matte, kind, strength);
+    let depth = if use_depth {
+        if !models::is_downloaded(ModelId::Depth) {
+            cli_download_one(ModelId::Depth)?;
+        }
+        Some(engine.depth(&img)?.0)
+    } else {
+        None
+    };
+    let opts = engine::DepthOptions { focus, dof };
+    let out = engine::blur_background(&img, &matte, depth.as_ref().map(|d| (d, &opts)), kind, strength);
     eprintln!("blurred in {:.1?}", t.elapsed());
     app::save_image(&out, Path::new(output), &app::ExportOptions::default())
 }

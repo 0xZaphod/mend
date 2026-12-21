@@ -277,6 +277,27 @@ impl Engine {
         Ok((GrayImage::from_fn(w, h, |x, y| Luma([(up.get_pixel(x, y).0[0].clamp(0.0, 1.0) * 255.0).round() as u8])), backend))
     }
 
+    // ------------------------------------------------------------ depth
+
+    /// Relative depth at image size (1 = nearest). Depth Anything V2 takes the image
+    /// with its short side at 518 px and both sides a multiple of 14.
+    pub fn depth(&mut self, image: &RgbaImage) -> Result<(DepthMap, Backend)> {
+        let backend = self.load(ModelId::Depth)?;
+        let sessions = &mut self.sessions.get_mut(&ModelId::Depth).expect("loaded").0;
+        let (w, h) = image.dimensions();
+        let s = 518.0 / w.min(h).max(1) as f32;
+        let m14 = |v: f32| ((v / 14.0).round() as u32).max(1) * 14;
+        let (rw, rh) = (m14(w as f32 * s), m14(h as f32 * s));
+        let px = normalized_nchw(image, rw, rh, IMAGENET_MEAN, IMAGENET_STD);
+        let outs = sessions[0].run(ort::inputs![Tensor::from_array(([1usize, 3, rh as usize, rw as usize], px))?])?;
+        let (shape, d) = outs[0].try_extract_tensor::<f32>()?;
+        let (oh, ow) = (shape[1] as u32, shape[2] as u32);
+        let (lo, hi) = d.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+        let span = (hi - lo).max(1e-6);
+        let small = DepthMap::from_raw(ow, oh, d.iter().map(|v| (v - lo) / span).collect()).context("depth shape")?;
+        Ok((imageops::resize(&small, w, h, imageops::FilterType::Triangle), backend))
+    }
+
     // ------------------------------------------------------------ upscaling
 
     /// Upscales by `factor` (2 or 4; the model is 4×, 2× is downsampled from it) in
@@ -605,13 +626,41 @@ impl BlurKind {
 /// Highlight emphasis for the lens blur: blur in a space where bright values dominate.
 const LENS_GAMMA: f32 = 3.0;
 
+/// Relative depth per pixel, 0 = farthest, 1 = nearest (normalised disparity).
+pub type DepthMap = image::ImageBuffer<Luma<f32>, Vec<f32>>;
+
+/// How depth controls the blur.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthOptions {
+    /// Point (image pixels) whose distance stays sharp; `None` = the subject's distance.
+    pub focus: Option<(f32, f32)>,
+    /// 0–100: how much depth around the focus distance stays sharp.
+    pub dof: f32,
+}
+
+/// Number of blur strengths rendered for depth mode; pixels mix between neighbours.
+const DEPTH_LEVELS: usize = 4;
+/// Depth distance (normalised disparity) over which blur ramps from none to full.
+const DEPTH_RAMP: f32 = 0.3;
+
 /// Blurs everything but the subject (`matte`: 255 = subject). `strength` 1–100 scales
 /// with image size (100 ≈ a 10 %-of-the-longer-side blur radius).
+///
+/// Without depth, all background gets the full blur. With depth, blur grows with the
+/// distance from the focus depth, in front of and behind it, like a real lens: blur
+/// (the circle of confusion) is roughly proportional to the disparity difference, which
+/// is what the depth model estimates.
 ///
 /// The background is blurred with the subject masked out and renormalised, so the
 /// subject doesn't bleed into a halo. Large blurs run on a downscaled copy (blurred
 /// content has no fine detail) and are upsampled; the subject stays full resolution.
-pub fn blur_background(image: &RgbaImage, matte: &GrayImage, kind: BlurKind, strength: f32) -> RgbaImage {
+pub fn blur_background(
+    image: &RgbaImage,
+    matte: &GrayImage,
+    depth: Option<(&DepthMap, &DepthOptions)>,
+    kind: BlurKind,
+    strength: f32,
+) -> RgbaImage {
     let (w, h) = image.dimensions();
     let resized;
     let matte = if matte.dimensions() == (w, h) {
@@ -624,26 +673,9 @@ pub fn blur_background(image: &RgbaImage, matte: &GrayImage, kind: BlurKind, str
     if w == 0 || h == 0 || radius < 1.0 {
         return image.clone();
     }
-    // Work at a scale where the blur radius is ~12 px.
-    let k = ((radius / 12.0).floor() as u32).max(1);
-    let (lw, lh) = (w.div_ceil(k) as usize, h.div_ceil(k) as usize);
-    let lr = radius / k as f32;
-    let encode = |v: u8| if kind == BlurKind::Lens { (v as f32 / 255.0).powf(LENS_GAMMA) } else { v as f32 / 255.0 };
-    let decode = |v: f32| if kind == BlurKind::Lens { v.max(0.0).powf(1.0 / LENS_GAMMA) * 255.0 } else { v * 255.0 };
 
-    // Low-res planes: background weight and weighted colour (area average of k×k blocks).
-    let mut planes = vec![vec![0f32; lw * lh]; 4];
-    for (x, y, p) in image.enumerate_pixels() {
-        let wt = 1.0 - matte.get_pixel(x, y).0[0] as f32 / 255.0;
-        let i = (y / k) as usize * lw + (x / k) as usize;
-        planes[3][i] += wt;
-        for c in 0..3 {
-            planes[c][i] += encode(p.0[c]) * wt;
-        }
-    }
-
-    // Centre for the zoom blur: centroid of the subject (image centre if none).
-    let centre = {
+    // Centre for the zoom blur: the focus point, else the subject's centroid.
+    let centre = depth.and_then(|(_, o)| o.focus).unwrap_or_else(|| {
         let (mut sx, mut sy, mut sm) = (0f64, 0f64, 0f64);
         for (x, y, p) in matte.enumerate_pixels() {
             let m = p.0[0] as f64;
@@ -651,9 +683,166 @@ pub fn blur_background(image: &RgbaImage, matte: &GrayImage, kind: BlurKind, str
             sy += y as f64 * m;
             sm += m;
         }
-        if sm > 0.0 { ((sx / sm) as f32 / k as f32, (sy / sm) as f32 / k as f32) } else { (lw as f32 / 2.0, lh as f32 / 2.0) }
+        if sm > 0.0 { ((sx / sm) as f32, (sy / sm) as f32) } else { (w as f32 / 2.0, h as f32 / 2.0) }
+    });
+
+    let Some((dmap, opts)) = depth else {
+        // Uniform: one full-strength field.
+        let bg_weight = |x, y| 1.0 - matte.get_pixel(x, y).0[0] as f32 / 255.0;
+        let Some(field) = blur_field(image, bg_weight, kind, radius, centre) else { return image.clone() };
+        let mut out = image.clone();
+        for (x, y, px) in out.enumerate_pixels_mut() {
+            let a = matte.get_pixel(x, y).0[0] as f32 / 255.0;
+            if a < 1.0 {
+                let bg = field.sample(x, y);
+                for c in 0..3 {
+                    px.0[c] = (px.0[c] as f32 * a + bg[c] * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        return out;
     };
 
+    // Focused on a picked point rather than the subject: depth alone decides, so the
+    // subject blurs too if it's off the focus plane.
+    let no_subject;
+    let matte = if opts.focus.is_some() {
+        no_subject = GrayImage::new(w, h);
+        &no_subject
+    } else {
+        matte
+    };
+    let dmap_resized;
+    let dmap = if dmap.dimensions() == (w, h) {
+        dmap
+    } else {
+        dmap_resized = imageops::resize(dmap, w, h, imageops::FilterType::Triangle);
+        &dmap_resized
+    };
+    let focus = focus_depth(dmap, matte, opts.focus);
+    let tolerance = opts.dof.clamp(0.0, 100.0) / 100.0 * 0.3;
+    // Fields at 1/4, 2/4, 3/4 and full strength; level 0 is the sharp original.
+    let bg_weight = |x, y| 1.0 - matte.get_pixel(x, y).0[0] as f32 / 255.0;
+    let fields: Vec<Option<BlurField>> =
+        (1..=DEPTH_LEVELS).map(|i| blur_field(image, bg_weight, kind, radius * i as f32 / DEPTH_LEVELS as f32, centre)).collect();
+    let mut out = image.clone();
+    for (x, y, px) in out.enumerate_pixels_mut() {
+        let a = matte.get_pixel(x, y).0[0] as f32 / 255.0;
+        if a >= 1.0 {
+            continue;
+        }
+        let dist = (dmap.get_pixel(x, y).0[0] - focus).abs();
+        let t = ((dist - tolerance) / DEPTH_RAMP).clamp(0.0, 1.0) * DEPTH_LEVELS as f32;
+        if t <= 0.0 {
+            continue;
+        }
+        let lo = t.floor() as usize;
+        let f = t - lo as f32;
+        let level = |i: usize| -> [f32; 3] {
+            match i {
+                0 => std::array::from_fn(|c| px.0[c] as f32),
+                i => fields[i - 1].as_ref().map_or_else(|| std::array::from_fn(|c| px.0[c] as f32), |fd| fd.sample(x, y)),
+            }
+        };
+        let a0 = level(lo);
+        let bg: [f32; 3] = if f > 0.0 && lo < DEPTH_LEVELS {
+            let a1 = level(lo + 1);
+            std::array::from_fn(|c| a0[c] * (1.0 - f) + a1[c] * f)
+        } else {
+            a0
+        };
+        for c in 0..3 {
+            px.0[c] = (px.0[c] as f32 * a + bg[c] * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// Depth that stays sharp: around the focus point if given, else the median depth of
+/// the subject, else the nearest quarter of the scene.
+fn focus_depth(dmap: &DepthMap, matte: &GrayImage, point: Option<(f32, f32)>) -> f32 {
+    let (w, h) = dmap.dimensions();
+    if let Some((fx, fy)) = point {
+        // Median of a small window, robust to edges.
+        let (cx, cy) = (fx.clamp(0.0, (w - 1) as f32) as i64, fy.clamp(0.0, (h - 1) as f32) as i64);
+        let r = (w.max(h) as i64 / 200).max(2);
+        let mut v: Vec<f32> = Vec::new();
+        for y in (cy - r).max(0)..=(cy + r).min(h as i64 - 1) {
+            for x in (cx - r).max(0)..=(cx + r).min(w as i64 - 1) {
+                v.push(dmap.get_pixel(x as u32, y as u32).0[0]);
+            }
+        }
+        return median(&mut v);
+    }
+    let mut v: Vec<f32> = dmap.pixels().zip(matte.pixels()).filter(|(_, m)| m.0[0] > 127).map(|(d, _)| d.0[0]).collect();
+    if v.is_empty() {
+        v = dmap.pixels().map(|d| d.0[0]).collect();
+        v.sort_by(f32::total_cmp);
+        return v[(v.len() * 3 / 4).min(v.len() - 1)];
+    }
+    median(&mut v)
+}
+
+fn median(v: &mut [f32]) -> f32 {
+    v.sort_by(f32::total_cmp);
+    v[v.len() / 2]
+}
+
+/// A blurred, renormalised background at low resolution, sampled bilinearly.
+struct BlurField {
+    lw: usize,
+    lh: usize,
+    k: f32,
+    colour: Vec<Vec<f32>>,
+    lens: bool,
+}
+
+impl BlurField {
+    fn bilinear(&self, pl: &[f32], x: u32, y: u32) -> f32 {
+        let (lw, lh) = (self.lw, self.lh);
+        let fx = ((x as f32 + 0.5) / self.k - 0.5).clamp(0.0, (lw - 1) as f32);
+        let fy = ((y as f32 + 0.5) / self.k - 0.5).clamp(0.0, (lh - 1) as f32);
+        let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(lw - 1), (y0 + 1).min(lh - 1));
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let a = pl[y0 * lw + x0] * (1.0 - tx) + pl[y0 * lw + x1] * tx;
+        let b = pl[y1 * lw + x0] * (1.0 - tx) + pl[y1 * lw + x1] * tx;
+        a * (1.0 - ty) + b * ty
+    }
+
+    fn sample(&self, x: u32, y: u32) -> [f32; 3] {
+        std::array::from_fn(|c| {
+            let v = self.bilinear(&self.colour[c], x, y);
+            if self.lens { v.max(0.0).powf(1.0 / LENS_GAMMA) * 255.0 } else { v * 255.0 }
+        })
+    }
+}
+
+/// Blurs the background (subject weighted out) with blur radius `radius` in full-res
+/// pixels. `None` if there is no background at all.
+fn blur_field(image: &RgbaImage, weight: impl Fn(u32, u32) -> f32, kind: BlurKind, radius: f32, centre: (f32, f32)) -> Option<BlurField> {
+    let (w, h) = image.dimensions();
+    if radius < 0.5 {
+        return None;
+    }
+    // Work at a scale where the blur radius is ~12 px.
+    let k = ((radius / 12.0).floor() as u32).max(1);
+    let (lw, lh) = (w.div_ceil(k) as usize, h.div_ceil(k) as usize);
+    let lr = radius / k as f32;
+    let lens = kind == BlurKind::Lens;
+    let encode = |v: u8| if lens { (v as f32 / 255.0).powf(LENS_GAMMA) } else { v as f32 / 255.0 };
+
+    // Low-res planes: weighted colour and weight (sums over k×k blocks).
+    let mut planes = vec![vec![0f32; lw * lh]; 4];
+    for (x, y, p) in image.enumerate_pixels() {
+        let wt = weight(x, y);
+        let i = (y / k) as usize * lw + (x / k) as usize;
+        planes[3][i] += wt;
+        for c in 0..3 {
+            planes[c][i] += encode(p.0[c]) * wt;
+        }
+    }
+    let centre = (centre.0 / k as f32, centre.1 / k as f32);
     let planes: Vec<Vec<f32>> = planes
         .into_iter()
         .map(|mut p| match kind {
@@ -688,34 +877,11 @@ pub fn blur_background(image: &RgbaImage, matte: &GrayImage, kind: BlurKind, str
             }
         }
     }
-    fill_invalid(&mut colour, &mut valid, lw, lh);
-
-    // Upsample (bilinear) and composite under the full-resolution subject.
-    let sample = |pl: &[f32], fx: f32, fy: f32| {
-        let x = (fx - 0.5).clamp(0.0, (lw - 1) as f32);
-        let y = (fy - 0.5).clamp(0.0, (lh - 1) as f32);
-        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
-        let (x1, y1) = ((x0 + 1).min(lw - 1), (y0 + 1).min(lh - 1));
-        let (tx, ty) = (x - x0 as f32, y - y0 as f32);
-        let a = pl[y0 * lw + x0] * (1.0 - tx) + pl[y0 * lw + x1] * tx;
-        let b = pl[y1 * lw + x0] * (1.0 - tx) + pl[y1 * lw + x1] * tx;
-        a * (1.0 - ty) + b * ty
-    };
-    let any_valid = valid.iter().any(|&v| v);
-    let mut out = image.clone();
-    let kf = k as f32;
-    for (x, y, px) in out.enumerate_pixels_mut() {
-        let a = matte.get_pixel(x, y).0[0] as f32 / 255.0;
-        if a >= 1.0 || !any_valid {
-            continue;
-        }
-        let (fx, fy) = ((x as f32 + 0.5) / kf, (y as f32 + 0.5) / kf);
-        for c in 0..3 {
-            let bg = decode(sample(&colour[c], fx, fy));
-            px.0[c] = (px.0[c] as f32 * a + bg * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-        }
+    if !valid.iter().any(|&v| v) {
+        return None;
     }
-    out
+    fill_invalid(&mut colour, &mut valid, lw, lh);
+    Some(BlurField { lw, lh, k: k as f32, colour, lens })
 }
 
 /// Fills cells where `valid` is false with the mean of valid neighbours, growing inwards
@@ -902,8 +1068,26 @@ mod blur_tests {
         }
     }
 
+    #[test]
+    fn depth_blur_keeps_focus_plane_sharp() {
+        // Checkerboard; depth rises left→right; no subject; focus on the left edge.
+        let img = RgbaImage::from_fn(300, 100, |x, y| {
+            let v = if (x / 3 + y / 3) % 2 == 0 { 255 } else { 0 };
+            image::Rgba([v, v, v, 255])
+        });
+        let matte = GrayImage::new(300, 100);
+        let depth = DepthMap::from_fn(300, 100, |x, _| Luma([x as f32 / 299.0]));
+        let opts = DepthOptions { focus: Some((5.0, 50.0)), dof: 25.0 };
+        let out = blur_background(&img, &matte, Some((&depth, &opts)), BlurKind::Gaussian, 60.0);
+        // In focus: untouched.
+        assert_eq!(out.get_pixel(10, 50), img.get_pixel(10, 50));
+        // Far from the focus depth: averaged towards grey.
+        let p = out.get_pixel(280, 50).0[0];
+        assert!((60..=200).contains(&p), "far pixel {p}");
+    }
+
     fn check_kind(img: &RgbaImage, matte: &GrayImage, kind: BlurKind) {
-        let out = blur_background(img, matte, kind, 50.0);
+        let out = blur_background(img, matte, None, kind, 50.0);
         // Subject pixels unchanged.
         assert_eq!(out.get_pixel(10, 10), img.get_pixel(10, 10));
         // Background deep inside is averaged towards grey.

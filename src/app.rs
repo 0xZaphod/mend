@@ -1,6 +1,6 @@
 //! The editor window: open an image, paint over what should go, and the model fills it in.
 
-use crate::engine::{Backend, BlurKind, Device, Engine, SamPoint};
+use crate::engine::{Backend, BlurKind, DepthMap, DepthOptions, Device, Engine, SamPoint};
 use crate::models::{self, Kind, ModelId};
 use anyhow::Result;
 use eframe::egui::{
@@ -79,6 +79,10 @@ struct Settings {
     /// Background blur strength, 1–100.
     blur_strength: f32,
     blur_type: BlurType,
+    /// Blur by estimated distance instead of uniformly behind the subject.
+    blur_depth: bool,
+    /// 0–100: how much depth around the focus stays sharp.
+    blur_dof: f32,
     /// Motion blur direction in degrees.
     blur_angle: f32,
 }
@@ -126,6 +130,8 @@ impl Default for Settings {
             blur_strength: 30.0,
             blur_type: BlurType::Lens,
             blur_angle: 0.0,
+            blur_depth: true,
+            blur_dof: 25.0,
         }
     }
 }
@@ -168,6 +174,14 @@ enum Action {
 }
 
 impl Action {
+    /// Every model the action needs; missing ones are downloaded first.
+    fn models(self, s: &Settings) -> Vec<ModelId> {
+        match self {
+            Action::BlurBackground if s.blur_depth => vec![ModelId::BiRefNet, ModelId::Depth],
+            _ => vec![self.model(s)],
+        }
+    }
+
     fn model(self, s: &Settings) -> ModelId {
         match self {
             Action::Select => ModelId::Sam,
@@ -252,7 +266,35 @@ enum Job {
     Matte { image: RgbaImage, generation: u64, purpose: MattePurpose, device: Device },
     Upscale { image: RgbaImage, model: ModelId, factor: u32, generation: u64, device: Device },
     /// Blur behind the subject; `matte` is reused when already known for this image.
-    Blur { image: RgbaImage, matte: Option<GrayImage>, generation: u64, kind: BlurKind, strength: f32, replace: bool, device: Device },
+    /// `matte`/`depth` are reused when already known for this image; `depth_opts` set
+    /// = depth-aware blur (computes the depth map if not given).
+    Blur {
+        image: RgbaImage,
+        matte: Option<GrayImage>,
+        depth: Option<DepthMap>,
+        depth_opts: Option<DepthOptions>,
+        generation: u64,
+        kind: BlurKind,
+        strength: f32,
+        replace: bool,
+        device: Device,
+    },
+}
+
+/// A blurred image plus what produced it, kept so other settings can re-render it.
+struct BlurResult {
+    image: RgbaImage,
+    inputs: BlurInputs,
+    backend: Option<Backend>,
+    took: Duration,
+}
+
+/// The unblurred image and the analysis it needs (matte, optional depth).
+#[derive(Clone)]
+struct BlurInputs {
+    source: RgbaImage,
+    matte: GrayImage,
+    depth: Option<DepthMap>,
 }
 
 /// What a background-removal matte is for once it arrives.
@@ -276,7 +318,7 @@ enum Event {
     /// The worker panicked; all job state must be reset.
     WorkerFailed(String),
     /// Result, the source it was made from and its matte (to re-blur at another strength).
-    Blurred { generation: u64, replace: bool, result: JobResult<(RgbaImage, RgbaImage, GrayImage, Option<Backend>, Duration)> },
+    Blurred { generation: u64, replace: bool, result: JobResult<BlurResult> },
     /// Progress of a long job, 0..1.
     JobProgress(f32),
     Progress(ModelId, f32),
@@ -330,19 +372,31 @@ fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> (Sender<Job>, std::thr
                         });
                         Event::Upscaled { generation, result }
                     }
-                    Job::Blur { image, matte, generation, kind, strength, replace, device } => Event::Blurred {
+                    Job::Blur { image, matte, depth, depth_opts, generation, kind, strength, replace, device } => Event::Blurred {
                         generation,
                         replace,
                         result: with_engine(&mut engine, device, |e| {
-                            let (matte, backend) = match matte {
-                                Some(m) => (m, None),
+                            let mut backend = None;
+                            let matte = match matte {
+                                Some(m) => m,
                                 None => {
                                     let (m, b) = e.matte(&image)?;
-                                    (m, Some(b))
+                                    backend = Some(b);
+                                    m
                                 }
                             };
-                            let out = crate::engine::blur_background(&image, &matte, kind, strength);
-                            Ok((out, image, matte, backend, t.elapsed()))
+                            let depth = match (depth, depth_opts) {
+                                (Some(d), _) => Some(d),
+                                (None, Some(_)) => {
+                                    let (d, b) = e.depth(&image)?;
+                                    backend = Some(b);
+                                    Some(d)
+                                }
+                                (None, None) => None,
+                            };
+                            let with_depth = depth.as_ref().zip(depth_opts.as_ref());
+                            let out = crate::engine::blur_background(&image, &matte, with_depth, kind, strength);
+                            Ok(BlurResult { image: out, inputs: BlurInputs { source: image, matte, depth }, backend, took: t.elapsed() })
                         }),
                     },
                 });
@@ -392,7 +446,7 @@ struct Doc {
     matte: Option<(u64, GrayImage)>,
     /// After a background blur: (generation of the blurred result, unblurred source, matte),
     /// so changing the strength re-renders from the source instead of compounding.
-    blur_source: Option<(u64, RgbaImage, GrayImage)>,
+    blur_source: Option<(u64, BlurInputs)>,
     /// Display texture scale relative to image pixels (1.0 unless the image exceeds max_tex).
     tex_scale: f32,
     /// Largest texture side we upload: MAX_TEX or the GPU's limit if smaller.
@@ -739,6 +793,10 @@ struct MendApp {
     blur_open: bool,
     /// Blur settings changed and should be (re)applied when idle.
     blur_dirty: bool,
+    /// Depth blur focus point (image pixels); `None` = focus on the subject.
+    blur_focus: Option<(f32, f32)>,
+    /// The next click on the image sets `blur_focus`.
+    picking_focus: bool,
     tool: Tool,
     /// Action waiting for its model download.
     pending: Option<Action>,
@@ -783,6 +841,8 @@ impl MendApp {
             models_open: false,
             blur_open: false,
             blur_dirty: false,
+            blur_focus: None,
+            picking_focus: false,
             tool: Tool::Brush,
             pending: None,
             sam_generation: None,
@@ -841,6 +901,8 @@ impl MendApp {
         match image::open(path) {
             Ok(img) => {
                 self.doc = Some(Doc::new(ctx, path.to_path_buf(), img.to_rgba8()));
+                self.blur_focus = None;
+                self.picking_focus = false;
                 self.view.fit = true;
                 self.s.last_dir = path.parent().map(Path::to_path_buf);
                 self.status = format!("Opened {}", path.display());
@@ -993,8 +1055,7 @@ impl MendApp {
 
     /// Runs `action` now, or downloads its model first and runs it afterwards.
     fn request(&mut self, ctx: &egui::Context, action: Action) {
-        let id = action.model(&self.s);
-        if !models::is_downloaded(id) {
+        if let Some(id) = action.models(&self.s).into_iter().find(|id| !models::is_downloaded(*id)) {
             match self.downloading {
                 // Already downloading this model: run the latest request when it's done.
                 Some((d, _)) if d == id => self.pending = Some(action),
@@ -1040,16 +1101,37 @@ impl MendApp {
                     BlurType::Motion => BlurKind::Motion { angle: self.s.blur_angle },
                     BlurType::Zoom => BlurKind::Zoom,
                 };
+                let depth_opts = self.s.blur_depth.then_some(DepthOptions { focus: self.blur_focus, dof: self.s.blur_dof });
                 let (job, text) = match &doc.blur_source {
                     // The current image is our blur result: re-blur its source.
-                    Some((g, src, m)) if *g == generation => (
-                        Job::Blur { image: src.clone(), matte: Some(m.clone()), generation, kind, strength, replace: true, device },
-                        "Blurring…",
+                    Some((g, inp)) if *g == generation => (
+                        Job::Blur {
+                            image: inp.source.clone(),
+                            matte: Some(inp.matte.clone()),
+                            depth: inp.depth.clone(),
+                            depth_opts,
+                            generation,
+                            kind,
+                            strength,
+                            replace: true,
+                            device,
+                        },
+                        if depth_opts.is_some() && inp.depth.is_none() { "Estimating depth…" } else { "Blurring…" },
                     ),
                     _ => {
                         let matte = doc.matte.as_ref().filter(|(g, _)| *g == generation).map(|(_, m)| m.clone());
-                        let text = if matte.is_none() { "Finding the subject…" } else { "Blurring…" };
-                        (Job::Blur { image: doc.image.clone(), matte, generation, kind, strength, replace: false, device }, text)
+                        let depth = None;
+                        let text = if matte.is_none() {
+                            "Finding the subject…"
+                        } else if depth_opts.is_some() && depth.is_none() {
+                            "Estimating depth…"
+                        } else {
+                            "Blurring…"
+                        };
+                        (
+                            Job::Blur { image: doc.image.clone(), matte, depth, depth_opts, generation, kind, strength, replace: false, device },
+                            text,
+                        )
                     }
                 };
                 self.image_job = true;
@@ -1254,7 +1336,7 @@ impl MendApp {
                     self.end_busy();
                     self.image_job = false;
                     match result {
-                        Ok((img, source, matte, backend, took)) => {
+                        Ok(BlurResult { image: img, inputs, backend, took }) => {
                             if let Some(b) = backend {
                                 self.backend = Some((ModelId::BiRefNet, b));
                             }
@@ -1270,7 +1352,7 @@ impl MendApp {
                                 self.commit_result(img, note);
                             }
                             if let Some(doc) = &mut self.doc {
-                                doc.blur_source = Some((doc.generation, source, matte));
+                                doc.blur_source = Some((doc.generation, inputs));
                             }
                         }
                         Err(e) => self.error = Some(e),
@@ -1297,7 +1379,8 @@ impl MendApp {
                         Ok(()) => {
                             self.status = format!("{} downloaded", id.info().name);
                             if let Some(a) = self.pending.take() {
-                                if a.model(&self.s) == id {
+                                if a.models(&self.s).contains(&id) {
+                                    // Runs, or downloads the next missing model first.
                                     self.request(ctx, a);
                                 }
                             } else if id == self.s.model {
@@ -1697,23 +1780,21 @@ impl MendApp {
             });
         });
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let prev = self.s.device;
-            egui::ComboBox::from_id_salt("device").selected_text(self.s.device.label()).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.s.device, Device::Auto, "Auto").on_hover_text("GPU if available, else CPU");
-                ui.selectable_value(&mut self.s.device, Device::Gpu, "GPU").on_hover_text("WebGPU: AMD, NVIDIA, Intel and Apple GPUs");
-                ui.selectable_value(&mut self.s.device, Device::Cpu, "CPU");
-            });
-            if self.s.device != prev {
-                self.backend = None;
-                self.sam_generation = None;
-                self.warm_up();
-            }
-            ui.label("Device");
-            if ui.button("Models…").on_hover_text("Choose, download or delete models").clicked() {
-                self.models_open = !self.models_open;
-            }
+        ui.separator();
+        if ui.button("Models…").on_hover_text("Choose, download or delete models").clicked() {
+            self.models_open = !self.models_open;
+        }
+        let prev = self.s.device;
+        egui::ComboBox::from_id_salt("device").selected_text(format!("Device: {}", self.s.device.label())).show_ui(ui, |ui| {
+            ui.selectable_value(&mut self.s.device, Device::Auto, "Auto").on_hover_text("GPU if available, else CPU");
+            ui.selectable_value(&mut self.s.device, Device::Gpu, "GPU").on_hover_text("WebGPU: AMD, NVIDIA, Intel and Apple GPUs");
+            ui.selectable_value(&mut self.s.device, Device::Cpu, "CPU");
         });
+        if self.s.device != prev {
+            self.backend = None;
+            self.sam_generation = None;
+            self.warm_up();
+        }
     }
 
     fn open_blur(&mut self) {
@@ -1727,7 +1808,7 @@ impl MendApp {
         if !self.blur_open {
             return;
         }
-        let applied = self.doc.as_ref().is_some_and(|d| d.blur_source.as_ref().is_some_and(|(g, _, _)| *g == d.generation));
+        let applied = self.doc.as_ref().is_some_and(|d| d.blur_source.as_ref().is_some_and(|(g, _)| *g == d.generation));
         let mut open = true;
         egui::Window::new("Blur background")
             .open(&mut open)
@@ -1749,6 +1830,33 @@ impl MendApp {
                     let r = ui.add(egui::Slider::new(&mut self.s.blur_angle, -90.0..=90.0).fixed_decimals(0).suffix("°").text("Angle"));
                     changed |= release(&r);
                 }
+                ui.separator();
+                let note = if models::is_downloaded(ModelId::Depth) {
+                    String::new()
+                } else {
+                    format!(" (downloads {:.0} MB)", ModelId::Depth.info().download_size() as f32 / 1e6)
+                };
+                changed |= ui
+                    .checkbox(&mut self.s.blur_depth, format!("Depth-aware{note}"))
+                    .on_hover_text("Blur grows with distance from the focus, in front and behind, like a real lens")
+                    .changed();
+                if self.s.blur_depth {
+                    let r = ui
+                        .add(egui::Slider::new(&mut self.s.blur_dof, 0.0..=100.0).fixed_decimals(0).text("Depth of field"))
+                        .on_hover_text("How much depth around the focus stays sharp");
+                    changed |= release(&r);
+                    ui.horizontal(|ui| {
+                        ui.label("Focus:");
+                        if ui.selectable_label(self.blur_focus.is_none() && !self.picking_focus, "Subject").clicked() && self.blur_focus.is_some() {
+                            self.blur_focus = None;
+                            changed = true;
+                        }
+                        let label = if self.picking_focus { "Click the image…" } else { "Pick point" };
+                        if ui.selectable_label(self.blur_focus.is_some() || self.picking_focus, label).on_hover_text("Click where the image should be sharp").clicked() {
+                            self.picking_focus = !self.picking_focus;
+                        }
+                    });
+                }
                 if changed {
                     self.blur_dirty = true;
                 }
@@ -1759,6 +1867,7 @@ impl MendApp {
             });
         if !open {
             self.blur_open = false;
+            self.picking_focus = false;
         }
         // Apply once idle, so a change made while a blur is rendering isn't lost.
         if self.blur_dirty && self.busy.is_none() {
@@ -2015,6 +2124,7 @@ impl MendApp {
         // Paint the mask.
         let mut stroke_done = false;
         let painting = self.tool == Tool::Brush
+            && !self.picking_focus
             && self.busy.is_none()
             && !self.export_open
             && !space
@@ -2032,9 +2142,33 @@ impl MendApp {
             stroke_done = true;
         }
 
+        // Picking the blur focus takes priority over the current tool.
+        let mut focus_picked = false;
+        if self.picking_focus && !space && resp.clicked_by(PointerButton::Primary)
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let ip = ((pos - img_rect.min) / v.zoom).to_pos2();
+            if ip.x >= 0.0 && ip.y >= 0.0 && ip.x < size.x && ip.y < size.y {
+                self.blur_focus = Some((ip.x, ip.y));
+                self.picking_focus = false;
+                self.blur_dirty = true;
+                focus_picked = true;
+            }
+        }
+        if self.blur_open
+            && self.s.blur_depth
+            && let Some((fx, fy)) = self.blur_focus
+        {
+            let c = img_rect.min + vec2(fx, fy) * v.zoom;
+            painter.circle_stroke(c, 10.0, Stroke::new(3.0, Color32::from_black_alpha(160)));
+            painter.circle_stroke(c, 10.0, Stroke::new(1.5, Color32::from_rgb(255, 210, 60)));
+            painter.line_segment([c - vec2(16.0, 0.0), c + vec2(16.0, 0.0)], Stroke::new(1.5, Color32::from_rgb(255, 210, 60)));
+            painter.line_segment([c - vec2(0.0, 16.0), c + vec2(0.0, 16.0)], Stroke::new(1.5, Color32::from_rgb(255, 210, 60)));
+        }
+
         // Select tool: a click adds a point (Shift = exclude).
         let mut select_now = false;
-        if self.tool == Tool::Select && !space && !self.compare && resp.clicked_by(PointerButton::Primary)
+        if self.tool == Tool::Select && !focus_picked && !space && !self.compare && resp.clicked_by(PointerButton::Primary)
             && let Some(pos) = resp.interact_pointer_pos()
         {
             let ip = ((pos - img_rect.min) / v.zoom).to_pos2();
@@ -2053,7 +2187,7 @@ impl MendApp {
         }
 
         // Cursor.
-        if self.tool == Tool::Select && resp.hovered() && !space && !panning {
+        if (self.tool == Tool::Select || self.picking_focus) && resp.hovered() && !space && !panning {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         } else if let Some(h) = resp.hover_pos()
             && !space
@@ -2140,6 +2274,9 @@ mod selftest {
         }
         if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "tools") {
             return step_tools(app, ctx, raw);
+        }
+        if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "depth") {
+            return step_depth(app, ctx, raw);
         }
         if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "models") {
             let sc = app.selftest.as_mut().unwrap();
@@ -2243,6 +2380,61 @@ mod selftest {
 
     fn space(raw: &mut egui::RawInput, pressed: bool) {
         raw.events.push(Event::Key { key: Key::Space, physical_key: Some(Key::Space), pressed, repeat: false, modifiers: Modifiers::NONE });
+    }
+
+    /// Depth-aware lens blur focused on the subject, then on a clicked point.
+    fn step_depth(app: &mut MendApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let sc = app.selftest.as_mut().unwrap();
+        sc.frame += 1;
+        let (frame, stage, out) = (sc.frame, sc.stage, sc.out.clone());
+        ctx.request_repaint();
+        let idle = app.busy.is_none() && !app.blur_dirty && app.downloading.is_none();
+        let next = |app: &mut MendApp| {
+            let sc = app.selftest.as_mut().unwrap();
+            sc.stage += 1;
+            sc.frame = 0;
+        };
+        let info = |app: &MendApp, label: &str| {
+            let d = app.doc.as_ref().unwrap();
+            eprintln!("selftest: {label}: undo {}, focus {:?}, status '{}', error {:?}", d.undo.len(), app.blur_focus, app.status, app.error);
+        };
+        match stage {
+            0 if idle && app.doc.is_some() && app.canvas_rect.is_positive() && frame > 30 => {
+                app.open_blur();
+                app.s.blur_type = BlurType::Lens;
+                app.s.blur_depth = true;
+                app.s.blur_dof = 25.0;
+                app.s.blur_strength = 25.0;
+                app.blur_dirty = true;
+                next(app);
+            }
+            1 if idle && frame > 10 => {
+                info(app, "depth, focus on subject");
+                shot(ctx, out.join("d1-subject.png"));
+                if let Some(d) = &app.doc {
+                    let _ = d.image.save(out.join("d1-image.png"));
+                }
+                next(app);
+            }
+            2 if frame > 5 => {
+                // Pick focus by clicking the trees at the top right.
+                app.picking_focus = true;
+                let d = app.doc.as_ref().unwrap();
+                let p = app.canvas_rect.min + app.view.pan + vec2(d.image.width() as f32 * 0.85, d.image.height() as f32 * 0.12) * app.view.zoom;
+                raw.events.push(Event::PointerMoved(p));
+                raw.events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+                raw.events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                next(app);
+            }
+            3 if idle && frame > 10 => {
+                raw.events.push(Event::PointerGone);
+                info(app, "depth, focus on trees");
+                shot(ctx, out.join("d2-trees.png"));
+                next(app);
+            }
+            4 if frame > 10 => ctx.send_viewport_cmd(ViewportCommand::Close),
+            _ => {}
+        }
     }
 
     /// Cutout → undo → select (click) → remove (Enter) → upscale 2×, with screenshots.

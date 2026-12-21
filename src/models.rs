@@ -12,6 +12,7 @@ pub enum ModelId {
     BiRefNet,
     EsrganFast,
     EsrganQuality,
+    Depth,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +21,7 @@ pub enum Kind {
     Segment,
     Matte,
     Upscale,
+    Depth,
 }
 
 /// One downloaded file. If `unzip` is set, `url` is a zip archive and these
@@ -135,6 +137,22 @@ pub const MODELS: &[ModelInfo] = &[
         graphs: &["model_fp16.onnx"],
     },
     ModelInfo {
+        id: ModelId::Depth,
+        kind: Kind::Depth,
+        name: "Depth Anything V2 small",
+        blurb: "Estimates distance, so blur grows with depth like a real lens (50 MB)",
+        licence: "Apache-2.0",
+        dir: "depth-anything-v2-small",
+        downloads: &[Download {
+            url: "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_fp16.onnx",
+            sha256: "2df6223f206b5164e21f664ace61dabeb9bb6a49b8b5a3e00510b4807d0f5b04",
+            size: 49_642_442,
+            file: "model_fp16.onnx",
+            unzip: &[],
+        }],
+        graphs: &["model_fp16.onnx"],
+    },
+    ModelInfo {
         id: ModelId::EsrganFast,
         kind: Kind::Upscale,
         name: "Real-ESRGAN general",
@@ -187,6 +205,7 @@ impl ModelId {
             "birefnet" => ModelId::BiRefNet,
             "fast" | "general" => ModelId::EsrganFast,
             "quality" | "x4plus" => ModelId::EsrganQuality,
+            "depth" => ModelId::Depth,
             _ => return None,
         })
     }
@@ -247,13 +266,14 @@ pub fn delete(id: ModelId) -> Result<()> {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Inpaint, Kind::Segment, Kind::Matte, Kind::Upscale];
+    pub const ALL: [Kind; 5] = [Kind::Inpaint, Kind::Segment, Kind::Matte, Kind::Depth, Kind::Upscale];
     pub fn label(self) -> &'static str {
         match self {
             Kind::Inpaint => "Object removal",
             Kind::Segment => "Click to select (Select tool)",
             Kind::Matte => "Background removal and blur (Background menu)",
             Kind::Upscale => "Upscaling (Upscale menu)",
+            Kind::Depth => "Depth-aware blur (Background menu)",
         }
     }
 }
