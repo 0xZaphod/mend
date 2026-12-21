@@ -1,6 +1,6 @@
 # Mend
 
-Remove unwanted objects from photos: paint over them and an inpainting model fills in the background. A native Rust desktop app in the spirit of IOPaint's erase tool.
+Remove unwanted objects from photos: paint over them and an inpainting model fills in the background.
 
 - **Models:** LaMa (best quality) and MI-GAN (fast). Downloaded on first use to `~/.local/share/mend/models` (or `MEND_MODELS_DIR`).
 - **Hardware:** ONNX Runtime with the WebGPU provider: Vulkan on Linux, D3D12 on Windows, Metal on macOS. Works on AMD, NVIDIA, Intel and Apple GPUs with no CUDA/ROCm install; falls back to CPU.
