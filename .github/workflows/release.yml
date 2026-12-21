@@ -22,7 +22,7 @@ jobs:
           - os: windows-latest
             name: windows
           # pyke ships the WebGPU build for Apple Silicon only.
-          - os: macos-14
+          - os: macos-latest
             name: macos
     runs-on: ${{ matrix.os }}
     steps:
