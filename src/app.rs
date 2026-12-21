@@ -23,6 +23,8 @@ const MAX_UPSCALE_PIXELS: u64 = 200_000_000;
 const DEFAULT_MASK_COLOR: [u8; 4] = [130, 70, 230, 150];
 
 pub fn run(initial: Option<PathBuf>) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let launch_token = crate::activate::take_launch_token();
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -49,6 +51,10 @@ pub fn run(initial: Option<PathBuf>) -> Result<()> {
         options,
         Box::new(move |cc| {
             let mut app = MendApp::new(cc);
+            #[cfg(target_os = "linux")]
+            {
+                app.launch_token = launch_token;
+            }
             if let Some(p) = initial {
                 app.open(&cc.egui_ctx, &p);
             }
@@ -874,6 +880,10 @@ struct MendApp {
     image_job: bool,
     checker: Option<TextureHandle>,
     ctx: egui::Context,
+    /// Launcher's startup tokens, used once to take focus (see activate.rs).
+    #[cfg(target_os = "linux")]
+    launch_token: Option<crate::activate::LaunchTokens>,
+    frames: u64,
     title: String,
     canvas_rect: Rect,
     #[cfg(feature = "selftest")]
@@ -918,6 +928,9 @@ impl MendApp {
             image_job: false,
             checker: None,
             ctx: cc.egui_ctx.clone(),
+            #[cfg(target_os = "linux")]
+            launch_token: None,
+            frames: 0,
             title: String::new(),
             canvas_rect: Rect::NOTHING,
             #[cfg(feature = "selftest")]
@@ -1716,8 +1729,20 @@ impl eframe::App for MendApp {
         selftest::step(self, ctx, raw);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.frames += 1;
+        // Once the window is mapped, complete the launcher's startup notification so the
+        // window manager gives us focus.
+        #[cfg(target_os = "linux")]
+        if self.frames >= 3
+            && let Some(token) = self.launch_token.take()
+            && let Err(e) = crate::activate::activate(&*frame, &token)
+        {
+            log::warn!("couldn't request focus: {e:#}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = frame;
         self.handle_events(&ctx);
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
             self.open(&ctx, &p);
@@ -2437,6 +2462,16 @@ mod selftest {
         }
         if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "depth") {
             return step_depth(app, ctx, raw);
+        }
+        if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "focus") {
+            let sc = app.selftest.as_mut().unwrap();
+            sc.frame += 1;
+            ctx.request_repaint();
+            if sc.frame == 90 {
+                eprintln!("selftest: focused {:?}", ctx.input(|i| i.viewport().focused));
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            return;
         }
         if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "blurflow") {
             let sc = app.selftest.as_mut().unwrap();

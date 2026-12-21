@@ -25,6 +25,9 @@ zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 # Same winit as eframe; used to pick the X11 backend (file drops don't work on Wayland in winit 0.30).
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11", "wayland"] }
+# Startup activation on X11/XWayland (see src/activate.rs); same versions eframe uses.
+x11rb = { version = "0.13", default-features = false, features = ["allow-unsafe-code"] }
+raw-window-handle = "0.6"
 
 # pyke only ships the macOS WebGPU build together with CoreML.
 [target.'cfg(target_os = "macos")'.dependencies]
