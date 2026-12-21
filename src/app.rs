@@ -1736,14 +1736,22 @@ impl eframe::App for MendApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.frames += 1;
-        // Once the window is mapped, complete the launcher's startup notification so the
-        // window manager gives us focus.
+        // Complete the launcher's startup notification so the window manager gives us
+        // focus: startup id on the window before it is first shown, then an activation
+        // request once it is.
         #[cfg(target_os = "linux")]
-        if self.frames >= 3
-            && let Some(token) = self.launch_token.take()
-            && let Err(e) = crate::activate::activate(&*frame, &token)
-        {
-            log::warn!("couldn't request focus: {e:#}");
+        if let Some(ann) = &self.launch_token {
+            if self.frames == 1
+                && let Err(e) = crate::activate::mark(&*frame, ann)
+            {
+                log::warn!("couldn't set the startup id: {e:#}");
+            }
+            if self.frames >= 3 {
+                if let Err(e) = crate::activate::activate(&*frame, ann) {
+                    log::warn!("couldn't request focus: {e:#}");
+                }
+                self.launch_token = None;
+            }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = frame;

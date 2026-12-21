@@ -78,20 +78,33 @@ pub fn announce(tokens: LaunchTokens) -> Result<Announcement> {
     Ok(Announcement { conn, root, tokens })
 }
 
-/// Once our window is shown: put the startup id on it and ask to be activated (in case
-/// the window manager wants an explicit request). Does nothing for non-X11 windows.
-pub fn activate(window: &impl HasWindowHandle, a: &Announcement) -> Result<()> {
-    let xwin = match window.window_handle().context("window handle")?.as_raw() {
-        RawWindowHandle::Xlib(h) => h.window as u32,
-        RawWindowHandle::Xcb(h) => h.window.get(),
-        _ => return Ok(()),
-    };
+fn x11_window(window: &impl HasWindowHandle) -> Result<Option<u32>> {
+    Ok(match window.window_handle().context("window handle")?.as_raw() {
+        RawWindowHandle::Xlib(h) => Some(h.window as u32),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
+    })
+}
+
+/// Puts the startup id on our window. Call while the window is still unmapped (eframe
+/// shows it after the first frame): the window manager reads it when the window maps.
+pub fn mark(window: &impl HasWindowHandle, a: &Announcement) -> Result<()> {
+    let Some(xwin) = x11_window(window)? else { return Ok(()) };
     let conn = &a.conn;
     if let Some(id) = a.tokens.x11.as_ref().or(a.tokens.wayland.as_ref()) {
         conn.change_property8(PropMode::REPLACE, xwin, atom(conn, "_NET_STARTUP_ID")?, atom(conn, "UTF8_STRING")?, id.as_bytes())?;
+        conn.flush()?;
+        log::info!("set startup id on window {xwin:#x} before it is shown");
     }
-    // Source 2 means "on the user's behalf" (pager/taskbar), which is accurate: the user
-    // just launched Mend.
+    Ok(())
+}
+
+/// Once the window is shown: ask to be activated, in case the window manager wants an
+/// explicit request. Source 2 means "on the user's behalf" (pager/taskbar), which is
+/// accurate: the user just launched Mend.
+pub fn activate(window: &impl HasWindowHandle, a: &Announcement) -> Result<()> {
+    let Some(xwin) = x11_window(window)? else { return Ok(()) };
+    let conn = &a.conn;
     let ev = ClientMessageEvent::new(32, xwin, atom(conn, "_NET_ACTIVE_WINDOW")?, [2u32, x11rb::CURRENT_TIME, 0, 0, 0]);
     conn.send_event(false, a.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, ev)?;
     conn.flush()?;
