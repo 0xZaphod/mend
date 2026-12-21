@@ -28,6 +28,8 @@ All commands take --device auto|gpu|cpu. MASK is an image of the same size; whit
 darktable external raster mask.";
 
 fn main() -> Result<()> {
+    // Warnings (e.g. from the file dialog) go to stderr; RUST_LOG=info shows more.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {

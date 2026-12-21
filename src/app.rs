@@ -232,6 +232,14 @@ fn wheel_adjust(ui: &egui::Ui, resp: &egui::Response, value: &mut f32, step: f32
     *value != before
 }
 
+/// `stem_suffix.ext`, or `stem_suffix-2.ext`, `-3`… if that already exists in `dir`, so
+/// the save dialog doesn't start on an existing file (still possible to pick one).
+fn free_file_name(dir: Option<&Path>, stem: &str, suffix: &str, ext: &str) -> String {
+    let name = |n: u32| if n < 2 { format!("{stem}_{suffix}.{ext}") } else { format!("{stem}_{suffix}-{n}.{ext}") };
+    let Some(dir) = dir else { return name(1) };
+    (1..1000).map(name).find(|n| !dir.join(n).exists()).unwrap_or_else(|| name(1))
+}
+
 fn mask_color32(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
@@ -961,13 +969,12 @@ impl MendApp {
         }
     }
 
-    /// Ctrl+S: re-export to the last export target with the current options,
-    /// or open the export dialog if this image hasn't been exported yet.
+    /// Save (Ctrl+S): straight to the file dialog with the current export settings,
+    /// pre-filled with a name that doesn't exist yet, so nothing is overwritten unless the
+    /// user picks an existing file (and confirms in the dialog).
     fn save(&mut self) {
-        match self.doc.as_ref().and_then(|d| d.save_path.clone()) {
-            Some(p) => self.write_export(p),
-            None if self.doc.is_some() => self.export_open = true,
-            None => {}
+        if self.doc.is_some() {
+            self.export_pick_file();
         }
     }
 
@@ -977,12 +984,22 @@ impl MendApp {
         let stem = doc.path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
         let mut dlg = rfd::FileDialog::new()
             .set_title("Export image")
-            .set_file_name(format!("{stem}_mend.{}", f.ext()))
+            .set_file_name(free_file_name(
+                doc.save_path.as_ref().and_then(|p| p.parent()).or(doc.path.parent()),
+                stem,
+                "mend",
+                f.ext(),
+            ))
             .add_filter(f.label(), f.extensions());
         if let Some(d) = doc.save_path.as_ref().and_then(|p| p.parent()).or(doc.path.parent()) {
             dlg = dlg.set_directory(d);
         }
-        if let Some(mut p) = dlg.save_file() {
+        let chosen = dlg.save_file();
+        log::info!("export dialog returned {chosen:?}");
+        if chosen.is_none() {
+            self.status = "Export cancelled: no file was chosen".into();
+        }
+        if let Some(mut p) = chosen {
             // Some portals drop the extension; the chosen format decides it.
             if ExportFormat::from_path(&p) != Some(f) {
                 p.set_extension(f.ext());
@@ -1000,6 +1017,7 @@ impl MendApp {
         }
         match save_image(&doc.image, &p, &opts) {
             Ok(()) => {
+                log::info!("exported {}", p.display());
                 self.status = format!("Exported {}", p.display());
                 doc.save_path = Some(p);
                 doc.dirty = false;
@@ -1477,11 +1495,19 @@ impl MendApp {
             _ => mask,
         };
         let stem = doc.path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-        let mut dlg = rfd::FileDialog::new().set_title("Export mask").set_file_name(format!("{stem}_mask.png")).add_filter("PNG", &["png"]);
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Export mask")
+            .set_file_name(free_file_name(doc.path.parent(), stem, "mask", "png"))
+            .add_filter("PNG", &["png"]);
         if let Some(d) = doc.path.parent() {
             dlg = dlg.set_directory(d);
         }
-        let Some(mut p) = dlg.save_file() else { return };
+        let chosen = dlg.save_file();
+        log::info!("mask dialog returned {chosen:?}");
+        let Some(mut p) = chosen else {
+            self.status = "Mask export cancelled: no file was chosen".into();
+            return;
+        };
         if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("png")) {
             p.set_extension("png");
         }
@@ -1732,7 +1758,7 @@ impl MendApp {
         if ui.button("Open").on_hover_text("Open image (Ctrl+O)").clicked() {
             self.open_dialog(&ctx);
         }
-        if ui.add_enabled(has_doc, egui::Button::new("Save")).on_hover_text("Save again to the last export (Ctrl+S)").clicked() {
+        if ui.add_enabled(has_doc, egui::Button::new("Save…")).on_hover_text("Save as a new file with the current export settings (Ctrl+S)").clicked() {
             self.save();
         }
         if ui.add_enabled(has_doc, egui::Button::new("Export…")).on_hover_text("Choose format, quality and size (Ctrl+Shift+E)").clicked() {
@@ -2790,6 +2816,19 @@ mod selftest {
 #[cfg(test)]
 mod export_tests {
     use super::*;
+
+    #[test]
+    fn free_file_name_skips_existing() {
+        let d = std::env::temp_dir().join(format!("mend-name-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(free_file_name(Some(&d), "IMG", "mend", "jpg"), "IMG_mend.jpg");
+        std::fs::write(d.join("IMG_mend.jpg"), b"x").unwrap();
+        assert_eq!(free_file_name(Some(&d), "IMG", "mend", "jpg"), "IMG_mend-2.jpg");
+        std::fs::write(d.join("IMG_mend-2.jpg"), b"x").unwrap();
+        assert_eq!(free_file_name(Some(&d), "IMG", "mend", "jpg"), "IMG_mend-3.jpg");
+        // A different format doesn't collide.
+        assert_eq!(free_file_name(Some(&d), "IMG", "mend", "png"), "IMG_mend.png");
+    }
 
     fn sample() -> RgbaImage {
         RgbaImage::from_fn(200, 100, |x, y| image::Rgba([(x % 256) as u8, (y * 2) as u8, ((x * y) % 256) as u8, if x < 20 { 0 } else { 255 }]))
