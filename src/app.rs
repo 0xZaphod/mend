@@ -83,6 +83,8 @@ struct Settings {
     blur_depth: bool,
     /// 0–100: how much depth around the focus stays sharp.
     blur_dof: f32,
+    /// Add noise matching the photo's to blurred areas.
+    blur_grain: bool,
     /// Motion blur direction in degrees.
     blur_angle: f32,
 }
@@ -132,6 +134,7 @@ impl Default for Settings {
             blur_angle: 0.0,
             blur_depth: true,
             blur_dof: 25.0,
+            blur_grain: true,
         }
     }
 }
@@ -276,6 +279,7 @@ enum Job {
         generation: u64,
         kind: BlurKind,
         strength: f32,
+        grain: bool,
         replace: bool,
         device: Device,
     },
@@ -372,7 +376,7 @@ fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> (Sender<Job>, std::thr
                         });
                         Event::Upscaled { generation, result }
                     }
-                    Job::Blur { image, matte, depth, depth_opts, generation, kind, strength, replace, device } => Event::Blurred {
+                    Job::Blur { image, matte, depth, depth_opts, generation, kind, strength, grain, replace, device } => Event::Blurred {
                         generation,
                         replace,
                         result: with_engine(&mut engine, device, |e| {
@@ -395,7 +399,7 @@ fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> (Sender<Job>, std::thr
                                 (None, None) => None,
                             };
                             let with_depth = depth.as_ref().zip(depth_opts.as_ref());
-                            let out = crate::engine::blur_background(&image, &matte, with_depth, kind, strength);
+                            let out = crate::engine::blur_background(&image, &matte, with_depth, kind, strength, grain);
                             Ok(BlurResult { image: out, inputs: BlurInputs { source: image, matte, depth }, backend, took: t.elapsed() })
                         }),
                     },
@@ -767,6 +771,10 @@ struct View {
     pan: Vec2,
     fit: bool,
     center: bool,
+    /// Refit whenever the canvas changes size, until the user zooms or pans.
+    auto_fit: bool,
+    /// Canvas size the view was last laid out for.
+    canvas: Vec2,
 }
 
 struct MendApp {
@@ -822,7 +830,7 @@ impl MendApp {
         let mut app = Self {
             s,
             doc: None,
-            view: View { zoom: 1.0, pan: Vec2::ZERO, fit: true, center: false },
+            view: View { zoom: 1.0, pan: Vec2::ZERO, fit: true, center: false, auto_fit: true, canvas: Vec2::ZERO },
             jobs,
             worker: Some(worker),
             busy_jobs: 0,
@@ -1113,6 +1121,7 @@ impl MendApp {
                             generation,
                             kind,
                             strength,
+                            grain: self.s.blur_grain,
                             replace: true,
                             device,
                         },
@@ -1129,7 +1138,7 @@ impl MendApp {
                             "Blurring…"
                         };
                         (
-                            Job::Blur { image: doc.image.clone(), matte, depth, depth_opts, generation, kind, strength, replace: false, device },
+                            Job::Blur { image: doc.image.clone(), matte, depth, depth_opts, generation, kind, strength, grain: self.s.blur_grain, replace: false, device },
                             text,
                         )
                     }
@@ -1561,6 +1570,7 @@ impl MendApp {
             // 100%: one image pixel per physical screen pixel.
             self.view.zoom = 1.0 / ctx.pixels_per_point();
             self.view.fit = false;
+            self.view.auto_fit = false;
             self.view.center = true;
         }
         self.compare = ctx.input(|i| i.key_down(Key::C)) && !ctx.egui_wants_keyboard_input();
@@ -1830,6 +1840,10 @@ impl MendApp {
                     let r = ui.add(egui::Slider::new(&mut self.s.blur_angle, -90.0..=90.0).fixed_decimals(0).suffix("°").text("Angle"));
                     changed |= release(&r);
                 }
+                changed |= ui
+                    .checkbox(&mut self.s.blur_grain, "Match grain")
+                    .on_hover_text("Add noise like the photo's own to blurred areas, which otherwise look too clean")
+                    .changed();
                 ui.separator();
                 let note = if models::is_downloaded(ModelId::Depth) {
                     String::new()
@@ -2061,10 +2075,21 @@ impl MendApp {
         let Some(doc) = &mut self.doc else { return };
         let size = doc.size();
         let v = &mut self.view;
+        // Window resized: refit if the user hasn't zoomed/panned, otherwise keep the point
+        // at the centre of the canvas at the centre.
+        if v.canvas != rect.size() {
+            if v.auto_fit {
+                v.fit = true;
+            } else if v.canvas != Vec2::ZERO {
+                v.pan += (rect.size() - v.canvas) / 2.0;
+            }
+            v.canvas = rect.size();
+        }
         if v.fit {
             v.zoom = (rect.width() / size.x).min(rect.height() / size.y).min(1.0) * 0.96;
             v.fit = false;
             v.center = true;
+            v.auto_fit = true;
         }
         if v.center {
             v.pan = (rect.size() - size * v.zoom) / 2.0;
@@ -2086,6 +2111,7 @@ impl MendApp {
                 let p = h - rect.min;
                 let img_pt = (p - v.pan) / v.zoom;
                 v.zoom = (v.zoom * zoom).clamp(0.01, 40.0);
+                v.auto_fit = false;
                 v.pan = p - img_pt * v.zoom;
             }
         }
@@ -2096,6 +2122,9 @@ impl MendApp {
             || (space && resp.dragged_by(PointerButton::Primary));
         if panning {
             v.pan += resp.drag_delta();
+            if resp.drag_delta() != Vec2::ZERO {
+                v.auto_fit = false;
+            }
         }
 
         let img_rect = Rect::from_min_size(rect.min + v.pan, size * v.zoom);
@@ -2277,6 +2306,42 @@ mod selftest {
         }
         if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "depth") {
             return step_depth(app, ctx, raw);
+        }
+        if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "resize") {
+            // Fit, resize the window, check the image still fits and is centred; then zoom,
+            // resize again, check the centre point stays put.
+            let sc = app.selftest.as_mut().unwrap();
+            sc.frame += 1;
+            ctx.request_repaint();
+            let report = |app: &MendApp, label: &str| {
+                let d = app.doc.as_ref().unwrap();
+                let r = app.canvas_rect;
+                let img = Rect::from_min_size(r.min + app.view.pan, d.size() * app.view.zoom);
+                eprintln!(
+                    "selftest: {label}: canvas {:.0}x{:.0}, image {:.0}x{:.0} at ({:.0},{:.0}), centre offset ({:.1},{:.1}), auto_fit {}",
+                    r.width(), r.height(), img.width(), img.height(), img.min.x - r.min.x, img.min.y - r.min.y,
+                    img.center().x - r.center().x, img.center().y - r.center().y, app.view.auto_fit
+                );
+            };
+            match sc.frame {
+                10 => ctx.send_viewport_cmd(ViewportCommand::Maximized(false)),
+                30 => report(app, "start"),
+                31 => ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(900.0, 600.0))),
+                60 => report(app, "smaller"),
+                61 => ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(1500.0, 1000.0))),
+                90 => report(app, "larger"),
+                91 => {
+                    let p = app.canvas_rect.center();
+                    raw.events.push(Event::PointerMoved(p));
+                    raw.events.push(Event::Zoom(1.5));
+                }
+                100 => report(app, "zoomed"),
+                101 => ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(1100.0, 800.0))),
+                130 => report(app, "zoomed+resized"),
+                140 => ctx.send_viewport_cmd(ViewportCommand::Close),
+                _ => {}
+            }
+            return;
         }
         if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "models") {
             let sc = app.selftest.as_mut().unwrap();

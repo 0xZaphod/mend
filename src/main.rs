@@ -146,7 +146,7 @@ fn cli_blur_bg(args: &[String]) -> Result<()> {
         None
     };
     let opts = engine::DepthOptions { focus, dof };
-    let out = engine::blur_background(&img, &matte, depth.as_ref().map(|d| (d, &opts)), kind, strength);
+    let out = engine::blur_background(&img, &matte, depth.as_ref().map(|d| (d, &opts)), kind, strength, !args.iter().any(|a| a == "--no-grain"));
     eprintln!("blurred in {:.1?}", t.elapsed());
     app::save_image(&out, Path::new(output), &app::ExportOptions::default())
 }
