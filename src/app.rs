@@ -265,6 +265,7 @@ struct MendApp {
     error: Option<String>,
     stroke_last: Option<Pos2>,
     compare: bool,
+    space_down: bool,
     title: String,
     canvas_rect: Rect,
     #[cfg(feature = "selftest")]
@@ -291,6 +292,7 @@ impl MendApp {
             error: None,
             stroke_last: None,
             compare: false,
+            space_down: false,
             title: String::new(),
             canvas_rect: Rect::NOTHING,
             #[cfg(feature = "selftest")]
@@ -531,6 +533,14 @@ impl MendApp {
             self.view.center = true;
         }
         self.compare = ctx.input(|i| i.key_down(Key::C)) && !ctx.egui_wants_keyboard_input();
+        // Space is the pan modifier. Swallow its key events before any widget runs, or the
+        // last-clicked toolbar control (which keeps focus) would be "clicked" by it.
+        self.space_down = self.doc.is_some()
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|i| {
+                i.events.retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, .. }));
+                i.key_down(Key::Space)
+            });
     }
 }
 
@@ -688,7 +698,7 @@ impl MendApp {
                     ui.label(format!("{}×{}  {:.0}%", d.image.width(), d.image.height(), self.view.zoom * ui.ctx().pixels_per_point() * 100.0));
                     ui.separator();
                 }
-                ui.weak("Scroll: zoom · Right/middle drag or Space: pan · Hold C: compare · [ ]: brush");
+                ui.weak("Scroll: brush size · Ctrl+scroll: zoom · Space+drag: pan · Hold C: compare");
             });
         });
     }
@@ -761,26 +771,31 @@ impl MendApp {
             v.center = false;
         }
 
-        // Zoom around the pointer.
         if resp.hovered() {
-            let (scroll, pinch, hover) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.pointer.hover_pos()));
-            let factor = pinch * (scroll * 0.0015).exp();
+            // egui reports Ctrl/Cmd+wheel and trackpad pinch as `zoom_delta`, and a plain
+            // wheel as scroll; Shift+wheel arrives as horizontal scroll, so sum both axes.
+            let (scroll, zoom, hover) = ui.input(|i| (i.smooth_scroll_delta.y + i.smooth_scroll_delta.x, i.zoom_delta(), i.pointer.hover_pos()));
+            // Wheel: brush size.
+            if scroll != 0.0 {
+                self.s.brush = (self.s.brush * (scroll * 0.002).exp()).clamp(4.0, 400.0);
+            }
+            // Ctrl+wheel / pinch: zoom around the pointer.
             if let Some(h) = hover
-                && (factor - 1.0).abs() > 1e-4
+                && (zoom - 1.0).abs() > 1e-4
             {
                 let p = h - rect.min;
                 let img_pt = (p - v.pan) / v.zoom;
-                v.zoom = (v.zoom * factor).clamp(0.01, 40.0);
+                v.zoom = (v.zoom * zoom).clamp(0.01, 40.0);
                 v.pan = p - img_pt * v.zoom;
             }
         }
-        // Pan.
-        let space = ui.input(|i| i.key_down(Key::Space));
-        if resp.dragged_by(PointerButton::Middle) || resp.dragged_by(PointerButton::Secondary) || (space && resp.dragged_by(PointerButton::Primary)) {
+        // Pan: Space + left drag, or right / middle drag.
+        let space = self.space_down;
+        let panning = resp.dragged_by(PointerButton::Middle)
+            || resp.dragged_by(PointerButton::Secondary)
+            || (space && resp.dragged_by(PointerButton::Primary));
+        if panning {
             v.pan += resp.drag_delta();
-        }
-        if resp.is_pointer_button_down_on() {
-            resp.request_focus(); // keep Space from activating a focused toolbar button
         }
 
         let img_rect = Rect::from_min_size(rect.min + v.pan, size * v.zoom);
@@ -827,6 +842,8 @@ impl MendApp {
             painter.circle_stroke(h, r, Stroke::new(3.0, Color32::from_black_alpha(160)));
             painter.circle_stroke(h, r, Stroke::new(1.5, Color32::WHITE));
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+        } else if panning {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         } else if space && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
@@ -857,6 +874,9 @@ mod selftest {
         stage: u32,
         /// Image-space points of the stroke.
         points: Vec<Pos2>,
+        /// `MEND_SELFTEST_MODE=nav`: check wheel / Ctrl+wheel / Space+drag instead.
+        nav: bool,
+        snap: (f32, f32, Vec2),
     }
 
     impl Script {
@@ -868,7 +888,8 @@ mod selftest {
                 .filter_map(|p| p.split_once(','))
                 .map(|(x, y)| pos2(x.parse().unwrap(), y.parse().unwrap()))
                 .collect();
-            Some(Self { out, frame: 0, stage: 0, points })
+            let nav = std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "nav");
+            Some(Self { out, frame: 0, stage: 0, points, nav, snap: (0.0, 0.0, Vec2::ZERO) })
         }
     }
 
@@ -884,6 +905,9 @@ mod selftest {
     }
 
     pub fn step(app: &mut MendApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if app.selftest.as_ref().is_some_and(|s| s.nav) {
+            return step_nav(app, ctx, raw);
+        }
         let Some(sc) = app.selftest.as_mut() else { return };
         sc.frame += 1;
         ctx.request_repaint();
@@ -940,6 +964,81 @@ mod selftest {
                 sc.frame = 0;
             }
             5 if sc.frame > 10 => ctx.send_viewport_cmd(ViewportCommand::Close),
+            _ => {}
+        }
+    }
+
+    fn wheel(raw: &mut egui::RawInput, dy: f32, modifiers: Modifiers) {
+        raw.events.push(Event::ModifiersChanged(modifiers));
+        raw.events.push(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers,
+        });
+    }
+
+    fn space(raw: &mut egui::RawInput, pressed: bool) {
+        raw.events.push(Event::Key { key: Key::Space, physical_key: Some(Key::Space), pressed, repeat: false, modifiers: Modifiers::NONE });
+    }
+
+    fn step_nav(app: &mut MendApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let ready = app.busy.is_none() && app.doc.is_some() && app.canvas_rect.is_positive();
+        let c = app.canvas_rect.center();
+        let state = (app.s.brush, app.view.zoom, app.view.pan);
+        let mask_empty = app.doc.as_ref().is_none_or(|d| d.mask_empty);
+        let auto = app.s.auto_run;
+        let sc = app.selftest.as_mut().unwrap();
+        sc.frame += 1;
+        ctx.request_repaint();
+        let report = |label: &str, before: (f32, f32, Vec2)| {
+            eprintln!(
+                "selftest: {label}: brush {:.1} -> {:.1}, zoom {:.3} -> {:.3}, pan ({:.0},{:.0}) -> ({:.0},{:.0})",
+                before.0, state.0, before.1, state.1, before.2.x, before.2.y, state.2.x, state.2.y
+            );
+        };
+        match sc.stage {
+            0 if ready && sc.frame > 30 => {
+                raw.events.push(Event::PointerMoved(c));
+                sc.snap = state;
+                wheel(raw, 3.0, Modifiers::NONE);
+                sc.stage = 1;
+                sc.frame = 0;
+            }
+            1 if sc.frame > 40 => {
+                report("wheel", sc.snap);
+                sc.snap = state;
+                wheel(raw, 3.0, Modifiers::CTRL);
+                sc.stage = 2;
+                sc.frame = 0;
+            }
+            2 if sc.frame > 40 => {
+                raw.events.push(Event::ModifiersChanged(Modifiers::NONE));
+                report("ctrl+wheel", sc.snap);
+                sc.snap = state;
+                space(raw, true);
+                sc.stage = 3;
+                sc.frame = 0;
+            }
+            3 if sc.frame == 3 => {
+                raw.events.push(Event::PointerButton { pos: c, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+            }
+            3 if (4..=24).contains(&sc.frame) => {
+                // 20 steps of (5, 3) => (100, 60) total.
+                raw.events.push(Event::PointerMoved(c + vec2(5.0, 3.0) * (sc.frame - 4) as f32));
+            }
+            3 if sc.frame == 26 => {
+                raw.events.push(Event::PointerButton { pos: c + vec2(100.0, 60.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                space(raw, false);
+            }
+            3 if sc.frame > 32 => {
+                report("space+drag", sc.snap);
+                eprintln!("selftest: mask empty after space+drag: {mask_empty}; auto-run unchanged: {auto}");
+                sc.stage = 4;
+                sc.frame = 0;
+            }
+            4 if sc.frame > 3 => ctx.send_viewport_cmd(ViewportCommand::Close),
             _ => {}
         }
     }
