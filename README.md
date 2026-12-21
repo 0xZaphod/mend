@@ -7,7 +7,7 @@ Remove unwanted objects from photos: paint over them and an inpainting model fil
 
 ## Use
 
-Open or drop an image, paint over what should go, release the mouse. Scroll changes the brush size, Ctrl+scroll zooms, Space+drag (or right/middle-drag) pans, hold `C` to compare with the original, `Ctrl+Z` undoes.
+Open or drop an image, paint over what should go, release the mouse. Scroll changes the brush size, Ctrl+scroll zooms, Space+drag (or right/middle-drag) pans, hold `C` to compare with the original, `Ctrl+Z` undoes. The colour swatch next to the brush sets the overlay colour and opacity. Export… (`Ctrl+Shift+E`) picks PNG, JPEG (quality) or lossless WebP, output size and transparency handling; `Ctrl+S` re-exports to the same file.
 
 Headless: `mend inpaint photo.jpg mask.png out.png [--model lama|migan] [--device auto|gpu|cpu]`
 

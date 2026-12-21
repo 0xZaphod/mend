@@ -68,7 +68,7 @@ fn cli_inpaint(args: &[String]) -> Result<()> {
     let t = std::time::Instant::now();
     let (out, _) = engine.inpaint(&img, &m, model)?;
     eprintln!("inpainted in {:.1?}", t.elapsed());
-    app::save_image(&out, std::path::Path::new(output))?;
+    app::save_image(&out, std::path::Path::new(output), &app::ExportOptions::default())?;
     Ok(())
 }
 

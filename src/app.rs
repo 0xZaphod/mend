@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 /// Largest texture side we upload; bigger photos are shown downscaled (editing stays full-res).
 const MAX_TEX: u32 = 8192;
 const MAX_UNDO: usize = 30;
-const MASK_COLOR: Color32 = Color32::from_rgba_premultiplied(110, 60, 200, 150);
+/// Default brush overlay colour (unmultiplied RGBA).
+const DEFAULT_MASK_COLOR: [u8; 4] = [130, 70, 230, 150];
 
 pub fn run(initial: Option<PathBuf>) -> Result<()> {
     let options = eframe::NativeOptions {
@@ -55,11 +56,86 @@ struct Settings {
     brush: f32,
     auto_run: bool,
     last_dir: Option<PathBuf>,
+    /// Brush overlay colour, unmultiplied RGBA (alpha = overlay opacity).
+    mask_color: [u8; 4],
+    export: ExportOptions,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { model: ModelId::Lama, device: Device::Auto, brush: 40.0, auto_run: true, last_dir: None }
+        Self {
+            model: ModelId::Lama,
+            device: Device::Auto,
+            brush: 40.0,
+            auto_run: true,
+            last_dir: None,
+            mask_color: DEFAULT_MASK_COLOR,
+            export: ExportOptions::default(),
+        }
+    }
+}
+
+fn mask_color32(c: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ExportFormat {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl ExportFormat {
+    const ALL: [ExportFormat; 3] = [ExportFormat::Png, ExportFormat::Jpeg, ExportFormat::Webp];
+    fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Png => "PNG",
+            ExportFormat::Jpeg => "JPEG",
+            ExportFormat::Webp => "WebP (lossless)",
+        }
+    }
+    fn ext(self) -> &'static str {
+        match self {
+            ExportFormat::Png => "png",
+            ExportFormat::Jpeg => "jpg",
+            ExportFormat::Webp => "webp",
+        }
+    }
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            ExportFormat::Png => &["png"],
+            ExportFormat::Jpeg => &["jpg", "jpeg"],
+            ExportFormat::Webp => &["webp"],
+        }
+    }
+    fn from_path(p: &Path) -> Option<Self> {
+        match p.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "png" => Some(ExportFormat::Png),
+            "jpg" | "jpeg" => Some(ExportFormat::Jpeg),
+            "webp" => Some(ExportFormat::Webp),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ExportOptions {
+    pub format: ExportFormat,
+    /// JPEG quality, 1–100.
+    pub jpeg_quality: u8,
+    /// Output size relative to the image, 0.1–1.0.
+    pub scale: f32,
+    /// PNG/WebP: keep the alpha channel. JPEG is always flattened onto `background`.
+    pub keep_alpha: bool,
+    /// Colour transparent areas are flattened onto (JPEG, or PNG/WebP without alpha).
+    pub background: [u8; 3],
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self { format: ExportFormat::Png, jpeg_quality: 92, scale: 1.0, keep_alpha: true, background: [255, 255, 255] }
     }
 }
 
@@ -172,8 +248,27 @@ impl Doc {
         self.mask_tex.set(ColorImage::filled([tw, th], Color32::TRANSPARENT), TextureOptions::LINEAR);
     }
 
+    /// Redraws the whole overlay, e.g. after the brush colour changed.
+    fn recolor_mask(&mut self, color: Color32) {
+        if self.mask_empty {
+            return;
+        }
+        let [tw, th] = self.mask_tex.resolution();
+        let (w, h) = self.mask.dimensions();
+        let s = self.tex_scale;
+        let mut pixels = Vec::with_capacity(tw * th);
+        for ty in 0..th {
+            let my = (((ty as f32 + 0.5) / s) as u32).min(h - 1);
+            for tx in 0..tw {
+                let mx = (((tx as f32 + 0.5) / s) as u32).min(w - 1);
+                pixels.push(if self.mask.get_pixel(mx, my).0[0] > 127 { color } else { Color32::TRANSPARENT });
+            }
+        }
+        self.mask_tex.set(ColorImage::new([tw, th], pixels), TextureOptions::LINEAR);
+    }
+
     /// Paints a round dab into the mask and refreshes that part of the overlay texture.
-    fn dab_line(&mut self, a: Pos2, b: Pos2, radius: f32) {
+    fn dab_line(&mut self, a: Pos2, b: Pos2, radius: f32, color: Color32) {
         let (w, h) = self.mask.dimensions();
         let steps = ((b - a).length() / (radius * 0.3).max(0.5)).ceil().max(1.0) as usize;
         let r2 = radius * radius;
@@ -209,7 +304,7 @@ impl Doc {
             for tx in tx0..tx1 {
                 let mx = (((tx as f32 + 0.5) / s) as u32).min(w - 1);
                 let my = (((ty as f32 + 0.5) / s) as u32).min(h - 1);
-                pixels.push(if self.mask.get_pixel(mx, my).0[0] > 127 { MASK_COLOR } else { Color32::TRANSPARENT });
+                pixels.push(if self.mask.get_pixel(mx, my).0[0] > 127 { color } else { Color32::TRANSPARENT });
             }
         }
         self.mask_tex.set_partial([tx0, ty0], ColorImage::new([tx1 - tx0, ty1 - ty0], pixels), TextureOptions::LINEAR);
@@ -227,18 +322,48 @@ fn to_color_image(img: &RgbaImage, scale: f32) -> ColorImage {
     }
 }
 
-pub fn save_image(img: &RgbaImage, path: &Path) -> Result<()> {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "jpg" | "jpeg" => {
-            let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
-            let f = std::io::BufWriter::new(std::fs::File::create(path)?);
-            image::codecs::jpeg::JpegEncoder::new_with_quality(f, 95).encode_image(&rgb)?;
+/// Writes `img` to `path`. The format comes from the extension (PNG if unknown);
+/// quality, size and transparency from `opts`.
+pub fn save_image(img: &RgbaImage, path: &Path, opts: &ExportOptions) -> Result<()> {
+    use image::{DynamicImage, ImageEncoder, codecs};
+    let format = ExportFormat::from_path(path).unwrap_or(ExportFormat::Png);
+    let scale = opts.scale.clamp(0.01, 1.0);
+    let scaled;
+    let img = if scale < 1.0 {
+        let w = ((img.width() as f32 * scale).round() as u32).max(1);
+        let h = ((img.height() as f32 * scale).round() as u32).max(1);
+        scaled = image::imageops::resize(img, w, h, image::imageops::FilterType::Lanczos3);
+        &scaled
+    } else {
+        img
+    };
+    let has_alpha = img.pixels().any(|p| p.0[3] < 255);
+    let keep_alpha = has_alpha && opts.keep_alpha && format != ExportFormat::Jpeg;
+    let out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let (w, h) = img.dimensions();
+    if keep_alpha {
+        match format {
+            ExportFormat::Webp => codecs::webp::WebPEncoder::new_lossless(out).write_image(img, w, h, image::ExtendedColorType::Rgba8)?,
+            _ => codecs::png::PngEncoder::new(out).write_image(img, w, h, image::ExtendedColorType::Rgba8)?,
         }
-        "bmp" => image::DynamicImage::ImageRgba8(img.clone()).to_rgb8().save(path)?,
-        _ => img.save(path)?,
+        return Ok(());
+    }
+    let rgb = if has_alpha { flatten(img, opts.background) } else { DynamicImage::ImageRgba8(img.clone()).to_rgb8() };
+    match format {
+        ExportFormat::Jpeg => codecs::jpeg::JpegEncoder::new_with_quality(out, opts.jpeg_quality.clamp(1, 100)).encode_image(&rgb)?,
+        ExportFormat::Webp => codecs::webp::WebPEncoder::new_lossless(out).write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)?,
+        ExportFormat::Png => codecs::png::PngEncoder::new(out).write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)?,
     }
     Ok(())
+}
+
+/// Composites `img` over a solid background colour.
+fn flatten(img: &RgbaImage, bg: [u8; 3]) -> image::RgbImage {
+    image::RgbImage::from_fn(img.width(), img.height(), |x, y| {
+        let p = img.get_pixel(x, y).0;
+        let a = p[3] as u32;
+        image::Rgb(std::array::from_fn(|c| ((p[c] as u32 * a + bg[c] as u32 * (255 - a) + 127) / 255) as u8))
+    })
 }
 
 // ---------------------------------------------------------------- app
@@ -266,6 +391,7 @@ struct MendApp {
     stroke_last: Option<Pos2>,
     compare: bool,
     space_down: bool,
+    export_open: bool,
     title: String,
     canvas_rect: Rect,
     #[cfg(feature = "selftest")]
@@ -293,6 +419,7 @@ impl MendApp {
             stroke_last: None,
             compare: false,
             space_down: false,
+            export_open: false,
             title: String::new(),
             canvas_rect: Rect::NOTHING,
             #[cfg(feature = "selftest")]
@@ -335,34 +462,129 @@ impl MendApp {
         }
     }
 
-    fn save(&mut self, save_as: bool) {
-        let Some(doc) = &mut self.doc else { return };
-        let target = match (&doc.save_path, save_as) {
-            (Some(p), false) => Some(p.clone()),
-            _ => {
-                let stem = doc.path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-                let ext = doc.path.extension().and_then(|s| s.to_str()).unwrap_or("png");
-                let ext = if image::ImageFormat::from_extension(ext).is_some_and(|f| f.can_write()) { ext } else { "png" };
-                let mut dlg = rfd::FileDialog::new()
-                    .set_title("Save image")
-                    .set_file_name(format!("{stem}_mend.{ext}"))
-                    .add_filter("PNG", &["png"])
-                    .add_filter("JPEG", &["jpg", "jpeg"])
-                    .add_filter("WebP", &["webp"]);
-                if let Some(d) = doc.path.parent() {
-                    dlg = dlg.set_directory(d);
-                }
-                dlg.save_file()
+    /// Ctrl+S: re-export to the last export target with the current options,
+    /// or open the export dialog if this image hasn't been exported yet.
+    fn save(&mut self) {
+        match self.doc.as_ref().and_then(|d| d.save_path.clone()) {
+            Some(p) => self.write_export(p),
+            None if self.doc.is_some() => self.export_open = true,
+            None => {}
+        }
+    }
+
+    fn export_pick_file(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let f = self.s.export.format;
+        let stem = doc.path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Export image")
+            .set_file_name(format!("{stem}_mend.{}", f.ext()))
+            .add_filter(f.label(), f.extensions());
+        if let Some(d) = doc.save_path.as_ref().and_then(|p| p.parent()).or(doc.path.parent()) {
+            dlg = dlg.set_directory(d);
+        }
+        if let Some(mut p) = dlg.save_file() {
+            // Some portals drop the extension; the chosen format decides it.
+            if ExportFormat::from_path(&p) != Some(f) {
+                p.set_extension(f.ext());
             }
-        };
-        let Some(p) = target else { return };
-        match save_image(&doc.image, &p) {
+            self.export_open = false;
+            self.write_export(p);
+        }
+    }
+
+    fn write_export(&mut self, p: PathBuf) {
+        let Some(doc) = &mut self.doc else { return };
+        let mut opts = self.s.export.clone();
+        if let Some(f) = ExportFormat::from_path(&p) {
+            opts.format = f;
+        }
+        match save_image(&doc.image, &p, &opts) {
             Ok(()) => {
-                self.status = format!("Saved {}", p.display());
+                self.status = format!("Exported {}", p.display());
                 doc.save_path = Some(p);
                 doc.dirty = false;
             }
-            Err(e) => self.error = Some(format!("Couldn't save: {e:#}")),
+            Err(e) => self.error = Some(format!("Couldn't export: {e:#}")),
+        }
+    }
+
+    fn export_window(&mut self, ctx: &egui::Context) {
+        if !self.export_open {
+            return;
+        }
+        let Some((w, h)) = self.doc.as_ref().map(|d| d.image.dimensions()) else {
+            self.export_open = false;
+            return;
+        };
+        let mut open = true;
+        let mut go = false;
+        egui::Window::new("Export")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let e = &mut self.s.export;
+                egui::Grid::new("export").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                    ui.label("Format");
+                    ui.horizontal(|ui| {
+                        for f in ExportFormat::ALL {
+                            ui.radio_value(&mut e.format, f, f.label());
+                        }
+                    });
+                    ui.end_row();
+
+                    if e.format == ExportFormat::Jpeg {
+                        ui.label("Quality");
+                        let mut q = e.jpeg_quality as u32;
+                        ui.add(egui::Slider::new(&mut q, 1..=100));
+                        e.jpeg_quality = q as u8;
+                        ui.end_row();
+                    }
+
+                    ui.label("Size");
+                    ui.horizontal(|ui| {
+                        let mut pct = (e.scale * 100.0).round() as u32;
+                        ui.add(egui::Slider::new(&mut pct, 10..=100).suffix(" %"));
+                        e.scale = pct as f32 / 100.0;
+                        let ow = ((w as f32 * e.scale).round() as u32).max(1);
+                        let oh = ((h as f32 * e.scale).round() as u32).max(1);
+                        ui.weak(format!("{ow} × {oh} px"));
+                    });
+                    ui.end_row();
+
+                    ui.label("Transparency");
+                    ui.horizontal(|ui| {
+                        if e.format == ExportFormat::Jpeg {
+                            ui.weak("JPEG has none; flattened onto");
+                        } else {
+                            ui.checkbox(&mut e.keep_alpha, "Keep");
+                            if !e.keep_alpha {
+                                ui.weak("flattened onto");
+                            }
+                        }
+                        if e.format == ExportFormat::Jpeg || !e.keep_alpha {
+                            ui.color_edit_button_srgb(&mut e.background);
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Export…").clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.export_open = false;
+                    }
+                });
+            });
+        if !open {
+            self.export_open = false;
+        }
+        if go {
+            self.export_pick_file();
         }
     }
 
@@ -480,7 +702,7 @@ impl MendApp {
         let cmd = Modifiers::COMMAND;
         // egui matches Shift loosely, so check the Shift variants first.
         let (save_as, save, redo, undo, open, run, esc, bigger, smaller, fit, one) = ctx.input_mut(|i| {
-            let save_as = i.consume_key(cmd | Modifiers::SHIFT, Key::S);
+            let save_as = i.consume_key(cmd | Modifiers::SHIFT, Key::S) || i.consume_key(cmd | Modifiers::SHIFT, Key::E);
             let save = i.consume_key(cmd, Key::S);
             let redo = i.consume_key(cmd | Modifiers::SHIFT, Key::Z) || i.consume_key(cmd, Key::Y);
             let undo = i.consume_key(cmd, Key::Z);
@@ -498,10 +720,10 @@ impl MendApp {
                 i.consume_key(Modifiers::NONE, Key::Num1),
             )
         });
-        if save_as {
-            self.save(true);
+        if save_as && self.doc.is_some() {
+            self.export_open = true;
         } else if save {
-            self.save(false);
+            self.save();
         }
         if redo {
             self.redo();
@@ -582,6 +804,7 @@ impl eframe::App for MendApp {
                     self.welcome(ui);
                 }
             });
+        self.export_window(&ctx);
         self.error_window(&ctx);
         if self.busy.is_some() || self.downloading.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -610,8 +833,11 @@ impl MendApp {
         if ui.button("Open").on_hover_text("Open image (Ctrl+O)").clicked() {
             self.open_dialog(&ctx);
         }
-        if ui.add_enabled(has_doc, egui::Button::new("Save")).on_hover_text("Save (Ctrl+S, Ctrl+Shift+S to save as)").clicked() {
-            self.save(false);
+        if ui.add_enabled(has_doc, egui::Button::new("Save")).on_hover_text("Save again to the last export (Ctrl+S)").clicked() {
+            self.save();
+        }
+        if ui.add_enabled(has_doc, egui::Button::new("Export…")).on_hover_text("Choose format, quality and size (Ctrl+Shift+E)").clicked() {
+            self.export_open = true;
         }
         ui.separator();
         let can_undo = self.doc.as_ref().is_some_and(|d| !d.undo.is_empty() || !d.mask_empty);
@@ -642,6 +868,13 @@ impl MendApp {
         ui.label("Brush");
         ui.add(egui::Slider::new(&mut self.s.brush, 4.0..=400.0).logarithmic(true).suffix(" px"))
             .on_hover_text("Brush size ( [ and ] )");
+        let prev_color = self.s.mask_color;
+        ui.color_edit_button_srgba_unmultiplied(&mut self.s.mask_color).on_hover_text("Brush colour and opacity");
+        if self.s.mask_color != prev_color
+            && let Some(d) = &mut self.doc
+        {
+            d.recolor_mask(mask_color32(self.s.mask_color));
+        }
         ui.checkbox(&mut self.s.auto_run, "Auto").on_hover_text("Remove as soon as you release the mouse");
         let can_run = self.busy.is_none() && self.doc.as_ref().is_some_and(|d| !d.mask_empty);
         if ui.add_enabled(can_run, egui::Button::new("Remove")).on_hover_text("Run on the painted area (Enter)").clicked() {
@@ -819,6 +1052,7 @@ impl MendApp {
         // Paint the mask.
         let mut stroke_done = false;
         let painting = self.busy.is_none()
+            && !self.export_open
             && !space
             && !self.compare
             && resp.is_pointer_button_down_on()
@@ -827,7 +1061,7 @@ impl MendApp {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 let ip = ((pos - img_rect.min) / v.zoom).to_pos2();
                 let last = self.stroke_last.unwrap_or(ip);
-                doc.dab_line(last, ip, self.s.brush / 2.0 / v.zoom);
+                doc.dab_line(last, ip, self.s.brush / 2.0 / v.zoom, mask_color32(self.s.mask_color));
                 self.stroke_last = Some(ip);
             }
         } else if self.stroke_last.take().is_some() {
@@ -917,6 +1151,12 @@ mod selftest {
         match sc.stage {
             0 if ready && sc.frame > 30 => {
                 shot(ctx, sc.out.join("1-open.png"));
+                if let Ok(c) = std::env::var("MEND_SELFTEST_COLOR") {
+                    let v: Vec<u8> = c.split(',').filter_map(|x| x.parse().ok()).collect();
+                    if let [r, g, b, a] = v[..] {
+                        app.s.mask_color = [r, g, b, a];
+                    }
+                }
                 app.s.brush = 60.0;
                 app.s.auto_run = true;
                 sc.stage = 1;
@@ -963,7 +1203,18 @@ mod selftest {
                 sc.stage = 5;
                 sc.frame = 0;
             }
-            5 if sc.frame > 10 => ctx.send_viewport_cmd(ViewportCommand::Close),
+            5 if sc.frame > 3 && std::env::var_os("MEND_SELFTEST_EXPORT").is_some() && !app.export_open => {
+                app.export_open = true;
+                app.s.export.format = ExportFormat::Jpeg;
+                sc.frame = 0;
+            }
+            5 if sc.frame > 30 && app.export_open => {
+                shot(ctx, sc.out.join("4-export.png"));
+                sc.stage = 6;
+                sc.frame = 0;
+            }
+            5 if sc.frame > 10 && std::env::var_os("MEND_SELFTEST_EXPORT").is_none() => ctx.send_viewport_cmd(ViewportCommand::Close),
+            6 if sc.frame > 5 => ctx.send_viewport_cmd(ViewportCommand::Close),
             _ => {}
         }
     }
@@ -1041,5 +1292,55 @@ mod selftest {
             4 if sc.frame > 3 => ctx.send_viewport_cmd(ViewportCommand::Close),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    fn sample() -> RgbaImage {
+        RgbaImage::from_fn(200, 100, |x, y| image::Rgba([(x % 256) as u8, (y * 2) as u8, ((x * y) % 256) as u8, if x < 20 { 0 } else { 255 }]))
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mend-export-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d.join(name)
+    }
+
+    #[test]
+    fn every_format_round_trips_with_scale() {
+        for f in ExportFormat::ALL {
+            let p = tmp(&format!("out.{}", f.ext()));
+            let opts = ExportOptions { format: f, scale: 0.5, ..Default::default() };
+            save_image(&sample(), &p, &opts).unwrap();
+            let back = image::open(&p).unwrap();
+            assert_eq!((back.width(), back.height()), (100, 50), "{f:?}");
+            // PNG/WebP keep alpha by default; JPEG can't.
+            assert_eq!(back.color().has_alpha(), f != ExportFormat::Jpeg, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn jpeg_quality_changes_size_and_alpha_is_flattened() {
+        let (lo, hi) = (tmp("lo.jpg"), tmp("hi.jpg"));
+        let mut opts = ExportOptions { jpeg_quality: 20, background: [0, 255, 0], ..Default::default() };
+        save_image(&sample(), &lo, &opts).unwrap();
+        opts.jpeg_quality = 98;
+        save_image(&sample(), &hi, &opts).unwrap();
+        assert!(std::fs::metadata(&lo).unwrap().len() < std::fs::metadata(&hi).unwrap().len());
+        // Fully transparent strip becomes the (green) background.
+        let p = image::open(&hi).unwrap().to_rgb8().get_pixel(5, 50).0;
+        assert!(p[1] > 230 && p[0] < 30 && p[2] < 30, "{p:?}");
+    }
+
+    #[test]
+    fn png_without_alpha_option_is_rgb() {
+        let p = tmp("flat.png");
+        save_image(&sample(), &p, &ExportOptions { keep_alpha: false, ..Default::default() }).unwrap();
+        let img = image::open(&p).unwrap();
+        assert!(!img.color().has_alpha());
+        assert_eq!(img.to_rgb8().get_pixel(5, 5).0, [255, 255, 255]);
     }
 }
