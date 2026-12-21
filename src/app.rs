@@ -194,6 +194,44 @@ impl Action {
     }
 }
 
+/// Mouse wheel over a slider: one `step` per wheel notch (trackpads accumulate), within
+/// `min..=max`. Returns whether the value changed. Call with the slider's response.
+fn wheel_adjust(ui: &egui::Ui, resp: &egui::Response, value: &mut f32, step: f32, min: f32, max: f32) -> bool {
+    if !resp.hovered() {
+        return false;
+    }
+    // In points; a wheel notch (one "line") counts as NOTCH points.
+    const NOTCH: f32 = 40.0;
+    let delta: f32 = ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                // Ctrl/Cmd+wheel is zoom, not an adjustment.
+                egui::Event::MouseWheel { unit, delta, modifiers, .. } if !modifiers.command => Some(match unit {
+                    egui::MouseWheelUnit::Point => delta.x + delta.y,
+                    egui::MouseWheelUnit::Line => (delta.x + delta.y) * NOTCH,
+                    egui::MouseWheelUnit::Page => (delta.x + delta.y).signum() * NOTCH,
+                }),
+                _ => None,
+            })
+            .sum()
+    });
+    if delta == 0.0 {
+        return false;
+    }
+    let id = resp.id.with("wheel_acc");
+    let mut acc = ui.data(|d| d.get_temp::<f32>(id).unwrap_or(0.0)) + delta;
+    let notches = (acc / NOTCH).trunc();
+    acc -= notches * NOTCH;
+    ui.data_mut(|d| d.insert_temp(id, acc));
+    if notches == 0.0 {
+        return false;
+    }
+    let before = *value;
+    *value = ((*value / step).round() * step + notches * step).clamp(min, max);
+    *value != before
+}
+
 fn mask_color32(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
@@ -801,6 +839,8 @@ struct MendApp {
     blur_open: bool,
     /// Blur settings changed and should be (re)applied when idle.
     blur_dirty: bool,
+    /// Last mouse-wheel change to a blur slider; applied once the wheel is still.
+    blur_wheel_at: Option<Instant>,
     /// Depth blur focus point (image pixels); `None` = focus on the subject.
     blur_focus: Option<(f32, f32)>,
     /// The next click on the image sets `blur_focus`.
@@ -849,6 +889,7 @@ impl MendApp {
             models_open: false,
             blur_open: false,
             blur_dirty: false,
+            blur_wheel_at: None,
             blur_focus: None,
             picking_focus: false,
             tool: Tool::Brush,
@@ -995,17 +1036,19 @@ impl MendApp {
 
                     if e.format == ExportFormat::Jpeg {
                         ui.label("Quality");
-                        let mut q = e.jpeg_quality as u32;
-                        ui.add(egui::Slider::new(&mut q, 1..=100));
-                        e.jpeg_quality = q as u8;
+                        let mut q = e.jpeg_quality as f32;
+                        let r = ui.add(egui::Slider::new(&mut q, 1.0..=100.0).fixed_decimals(0));
+                        wheel_adjust(ui, &r, &mut q, 1.0, 1.0, 100.0);
+                        e.jpeg_quality = q.round() as u8;
                         ui.end_row();
                     }
 
                     ui.label("Size");
                     ui.horizontal(|ui| {
-                        let mut pct = (e.scale * 100.0).round() as u32;
-                        ui.add(egui::Slider::new(&mut pct, 10..=100).suffix(" %"));
-                        e.scale = pct as f32 / 100.0;
+                        let mut pct = (e.scale * 100.0).round();
+                        let r = ui.add(egui::Slider::new(&mut pct, 10.0..=100.0).fixed_decimals(0).suffix(" %"));
+                        wheel_adjust(ui, &r, &mut pct, 1.0, 10.0, 100.0);
+                        e.scale = pct / 100.0;
                         let ow = ((w as f32 * e.scale).round() as u32).max(1);
                         let oh = ((h as f32 * e.scale).round() as u32).max(1);
                         ui.weak(format!("{ow} × {oh} px"));
@@ -1719,8 +1762,12 @@ impl MendApp {
             self.set_tool(&ctx, tool);
         }
         if self.tool == Tool::Brush {
-            ui.add(egui::Slider::new(&mut self.s.brush, 4.0..=400.0).logarithmic(true).fixed_decimals(0).suffix(" px"))
+            let r = ui
+                .add(egui::Slider::new(&mut self.s.brush, 4.0..=400.0).logarithmic(true).fixed_decimals(0).suffix(" px"))
                 .on_hover_text("Brush size (mouse wheel, [ and ])");
+            wheel_adjust(ui, &r, &mut self.s.brush, 1.0, 4.0, 400.0);
+            #[cfg(feature = "selftest")]
+            ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("brush_rect"), r.rect));
         }
         let prev_color = self.s.mask_color;
         ui.color_edit_button_srgba_unmultiplied(&mut self.s.mask_color).on_hover_text("Mask colour and opacity");
@@ -1834,11 +1881,16 @@ impl MendApp {
                 });
                 let mut changed = self.s.blur_type != before;
                 let release = |r: &egui::Response| r.drag_stopped() || (r.changed() && !r.dragged());
+                let mut wheeled = false;
                 let r = ui.add(egui::Slider::new(&mut self.s.blur_strength, 0.0..=100.0).fixed_decimals(0).text("Strength"));
                 changed |= release(&r);
+                wheeled |= wheel_adjust(ui, &r, &mut self.s.blur_strength, 1.0, 0.0, 100.0);
+                #[cfg(feature = "selftest")]
+                ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("strength_rect"), r.rect));
                 if self.s.blur_type == BlurType::Motion {
                     let r = ui.add(egui::Slider::new(&mut self.s.blur_angle, -90.0..=90.0).fixed_decimals(0).suffix("°").text("Angle"));
                     changed |= release(&r);
+                    wheeled |= wheel_adjust(ui, &r, &mut self.s.blur_angle, 1.0, -90.0, 90.0);
                 }
                 changed |= ui
                     .checkbox(&mut self.s.blur_grain, "Match grain")
@@ -1859,6 +1911,7 @@ impl MendApp {
                         .add(egui::Slider::new(&mut self.s.blur_dof, 0.0..=100.0).fixed_decimals(0).text("Depth of field"))
                         .on_hover_text("How much depth around the focus stays sharp");
                     changed |= release(&r);
+                    wheeled |= wheel_adjust(ui, &r, &mut self.s.blur_dof, 1.0, 0.0, 100.0);
                     ui.horizontal(|ui| {
                         ui.label("Focus:");
                         if ui.selectable_label(self.blur_focus.is_none() && !self.picking_focus, "Subject").clicked() && self.blur_focus.is_some() {
@@ -1874,7 +1927,11 @@ impl MendApp {
                 if changed {
                     self.blur_dirty = true;
                 }
-                ui.weak("Keeps the subject sharp and blurs the rest; applies when\nyou release the slider. Strength scales with image size.");
+                // Wheel adjustments apply once the wheel has been still for a moment.
+                if wheeled {
+                    self.blur_wheel_at = Some(Instant::now());
+                }
+                ui.weak("Keeps the subject sharp and blurs the rest; applies when you\nrelease the slider (or stop scrolling on it). Strength scales with image size.");
                 if applied {
                     ui.weak("Set strength to 0 (or Ctrl+Z) to undo the blur.");
                 }
@@ -1882,6 +1939,14 @@ impl MendApp {
         if !open {
             self.blur_open = false;
             self.picking_focus = false;
+        }
+        if let Some(t) = self.blur_wheel_at {
+            if t.elapsed() >= Duration::from_millis(300) {
+                self.blur_wheel_at = None;
+                self.blur_dirty = true;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
         }
         // Apply once idle, so a change made while a blur is rendering isn't lost.
         if self.blur_dirty && self.busy.is_none() {
@@ -2306,6 +2371,55 @@ mod selftest {
         }
         if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "depth") {
             return step_depth(app, ctx, raw);
+        }
+        if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "wheel") {
+            let sc = app.selftest.as_mut().unwrap();
+            sc.frame += 1;
+            ctx.request_repaint();
+            let rect = |k: &str| ctx.data(|d| d.get_temp::<Rect>(egui::Id::NULL.with(k)));
+            let notch = |raw: &mut egui::RawInput, n: f32| {
+                raw.events.push(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, n),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                })
+            };
+            let f = sc.frame;
+            let idle = app.busy.is_none() && !app.blur_dirty && app.blur_wheel_at.is_none();
+            match f {
+                30 => app.open_blur(),
+                40 => {
+                    if let Some(r) = rect("strength_rect") {
+                        raw.events.push(Event::PointerMoved(r.center()));
+                    }
+                }
+                41..=43 => notch(raw, 1.0),
+                45 => eprintln!("selftest: after 3 notches: strength {} (pending apply {})", app.s.blur_strength, app.blur_wheel_at.is_some()),
+                46..=3000 if idle && app.doc.as_ref().is_some_and(|d| !d.undo.is_empty()) && sc.stage == 0 => {
+                    sc.stage = 1;
+                    eprintln!("selftest: applied: undo {}, status '{}'", app.doc.as_ref().unwrap().undo.len(), app.status);
+                    app.blur_open = false;
+                    sc.frame = 5000;
+                }
+                5010 => {
+                    let before = app.s.brush;
+                    app.selftest.as_mut().unwrap().snap.0 = before;
+                    if let Some(r) = rect("brush_rect") {
+                        raw.events.push(Event::PointerMoved(r.center()));
+                    }
+                }
+                5011..=5012 => notch(raw, 1.0),
+                5015 => eprintln!("selftest: brush {} -> {}", app.selftest.as_ref().unwrap().snap.0, app.s.brush),
+                5020 => ctx.send_viewport_cmd(ViewportCommand::Close),
+                3001 => {
+                    eprintln!("selftest: blur never applied: strength {}, busy {:?}, error {:?}", app.s.blur_strength, app.busy, app.error);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                _ => {}
+            }
+            return;
         }
         if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "resize") {
             // Fit, resize the window, check the image still fits and is centred; then zoom,
