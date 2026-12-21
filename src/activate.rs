@@ -17,7 +17,7 @@
 use anyhow::{Context, Result};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask, PropMode};
+use x11rb::protocol::xproto::{self, ClientMessageEvent, ConnectionExt, EventMask, PropMode};
 use x11rb::wrapper::ConnectionExt as _;
 
 /// Startup tokens from the launcher.
@@ -43,28 +43,24 @@ pub fn take_launch_token() -> Option<LaunchTokens> {
     (t.x11.is_some() || t.wayland.is_some()).then_some(t)
 }
 
-/// Completes the startup notification for our window and asks to be activated.
-/// Does nothing for non-X11 windows.
-pub fn activate(window: &impl HasWindowHandle, tokens: &LaunchTokens) -> Result<()> {
-    let xwin = match window.window_handle().context("window handle")?.as_raw() {
-        RawWindowHandle::Xlib(h) => h.window as u32,
-        RawWindowHandle::Xcb(h) => h.window.get(),
-        _ => return Ok(()),
-    };
+/// Our own X connection, kept open from `announce` until `activate` so the window
+/// manager associates the startup-notification messages with this process.
+pub struct Announcement {
+    conn: x11rb::rust_connection::RustConnection,
+    root: u32,
+    tokens: LaunchTokens,
+}
+
+/// Sends the startup notification "remove" message for the launcher's tokens *before*
+/// our window exists, as a window toolkit would when creating its first window. KWin
+/// decides about focus when the window is mapped, so doing this afterwards is too late.
+pub fn announce(tokens: LaunchTokens) -> Result<Announcement> {
     let (conn, screen) = x11rb::connect(None).context("connecting to X")?;
     let root = conn.setup().roots[screen].root;
-    let atom = |name: &str| -> Result<u32> { Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom) };
-
-    // The window carries the startup id, as if it had been created with it.
-    let utf8 = atom("UTF8_STRING")?;
-    if let Some(id) = tokens.x11.as_ref().or(tokens.wayland.as_ref()) {
-        conn.change_property8(PropMode::REPLACE, xwin, atom("_NET_STARTUP_ID")?, utf8, id.as_bytes())?;
-    }
-
-    // Startup notification "remove" message per token: sent to the root window in
-    // 20-byte chunks, the first as _NET_STARTUP_INFO_BEGIN, then _NET_STARTUP_INFO,
-    // NUL-terminated.
-    let (begin, more) = (atom("_NET_STARTUP_INFO_BEGIN")?, atom("_NET_STARTUP_INFO")?);
+    // Messages need a source window: a tiny unmapped input-only window of ours.
+    let src = conn.generate_id()?;
+    conn.create_window(0, src, root, -1, -1, 1, 1, 0, xproto::WindowClass::INPUT_ONLY, 0, &xproto::CreateWindowAux::new())?;
+    let (begin, more) = (atom(&conn, "_NET_STARTUP_INFO_BEGIN")?, atom(&conn, "_NET_STARTUP_INFO")?);
     let mut ids: Vec<&String> = tokens.wayland.iter().chain(tokens.x11.iter()).collect();
     ids.dedup();
     for id in ids {
@@ -73,17 +69,38 @@ pub fn activate(window: &impl HasWindowHandle, tokens: &LaunchTokens) -> Result<
         for (i, chunk) in msg.chunks(20).enumerate() {
             let mut data = [0u8; 20];
             data[..chunk.len()].copy_from_slice(chunk);
-            let ev = ClientMessageEvent::new(8, xwin, if i == 0 { begin } else { more }, data);
+            let ev = ClientMessageEvent::new(8, src, if i == 0 { begin } else { more }, data);
             conn.send_event(false, root, EventMask::PROPERTY_CHANGE, ev)?;
         }
     }
-
-    // Ask the window manager to activate us. Source 2 means "on the user's behalf"
-    // (pager/taskbar), which is accurate: the user just launched Mend.
-    let ev = ClientMessageEvent::new(32, xwin, atom("_NET_ACTIVE_WINDOW")?, [2u32, x11rb::CURRENT_TIME, 0, 0, 0]);
-    conn.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, ev)?;
     conn.flush()?;
+    log::info!("announced startup completion for launch tokens");
+    Ok(Announcement { conn, root, tokens })
+}
+
+/// Once our window is shown: put the startup id on it and ask to be activated (in case
+/// the window manager wants an explicit request). Does nothing for non-X11 windows.
+pub fn activate(window: &impl HasWindowHandle, a: &Announcement) -> Result<()> {
+    let xwin = match window.window_handle().context("window handle")?.as_raw() {
+        RawWindowHandle::Xlib(h) => h.window as u32,
+        RawWindowHandle::Xcb(h) => h.window.get(),
+        _ => return Ok(()),
+    };
+    let conn = &a.conn;
+    if let Some(id) = a.tokens.x11.as_ref().or(a.tokens.wayland.as_ref()) {
+        conn.change_property8(PropMode::REPLACE, xwin, atom(conn, "_NET_STARTUP_ID")?, atom(conn, "UTF8_STRING")?, id.as_bytes())?;
+    }
+    // Source 2 means "on the user's behalf" (pager/taskbar), which is accurate: the user
+    // just launched Mend.
+    let ev = ClientMessageEvent::new(32, xwin, atom(conn, "_NET_ACTIVE_WINDOW")?, [2u32, x11rb::CURRENT_TIME, 0, 0, 0]);
+    conn.send_event(false, a.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, ev)?;
+    conn.flush()?;
+    log::info!("requested activation of window {xwin:#x}");
     Ok(())
+}
+
+fn atom(conn: &impl Connection, name: &str) -> Result<u32> {
+    Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom)
 }
 
 /// Quoting for startup-notification values: backslash before `"`, `\` and spaces.

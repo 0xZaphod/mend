@@ -23,8 +23,12 @@ const MAX_UPSCALE_PIXELS: u64 = 200_000_000;
 const DEFAULT_MASK_COLOR: [u8; 4] = [130, 70, 230, 150];
 
 pub fn run(initial: Option<PathBuf>) -> Result<()> {
+    // Announce the end of the launch before the window exists (see activate.rs). Only
+    // for X11/XWayland, which is what we use whenever DISPLAY is set.
     #[cfg(target_os = "linux")]
-    let launch_token = crate::activate::take_launch_token();
+    let launch_token = crate::activate::take_launch_token()
+        .filter(|_| std::env::var_os("MEND_WAYLAND").is_none() && std::env::var_os("DISPLAY").is_some())
+        .and_then(|t| crate::activate::announce(t).map_err(|e| log::warn!("startup notification failed: {e:#}")).ok());
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -882,7 +886,7 @@ struct MendApp {
     ctx: egui::Context,
     /// Launcher's startup tokens, used once to take focus (see activate.rs).
     #[cfg(target_os = "linux")]
-    launch_token: Option<crate::activate::LaunchTokens>,
+    launch_token: Option<crate::activate::Announcement>,
     frames: u64,
     title: String,
     canvas_rect: Rect,
