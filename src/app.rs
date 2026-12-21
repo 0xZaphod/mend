@@ -323,6 +323,7 @@ enum Job {
         depth: Option<DepthMap>,
         depth_opts: Option<DepthOptions>,
         generation: u64,
+        source_generation: u64,
         kind: BlurKind,
         strength: f32,
         grain: bool,
@@ -335,7 +336,8 @@ enum Job {
 struct BlurResult {
     image: RgbaImage,
     inputs: BlurInputs,
-    backend: Option<Backend>,
+    /// The model that ran last (subject or depth) and where.
+    backend: Option<(ModelId, Backend)>,
     took: Duration,
 }
 
@@ -343,6 +345,9 @@ struct BlurResult {
 #[derive(Clone)]
 struct BlurInputs {
     source: RgbaImage,
+    /// Version of `source`, so its matte/depth are reused once it is current again
+    /// (e.g. after undoing the blur).
+    source_generation: u64,
     matte: GrayImage,
     depth: Option<DepthMap>,
 }
@@ -422,7 +427,7 @@ fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> (Sender<Job>, std::thr
                         });
                         Event::Upscaled { generation, result }
                     }
-                    Job::Blur { image, matte, depth, depth_opts, generation, kind, strength, grain, replace, device } => Event::Blurred {
+                    Job::Blur { image, matte, depth, depth_opts, generation, source_generation, kind, strength, grain, replace, device } => Event::Blurred {
                         generation,
                         replace,
                         result: with_engine(&mut engine, device, |e| {
@@ -431,7 +436,7 @@ fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> (Sender<Job>, std::thr
                                 Some(m) => m,
                                 None => {
                                     let (m, b) = e.matte(&image)?;
-                                    backend = Some(b);
+                                    backend = Some((ModelId::BiRefNet, b));
                                     m
                                 }
                             };
@@ -439,14 +444,14 @@ fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> (Sender<Job>, std::thr
                                 (Some(d), _) => Some(d),
                                 (None, Some(_)) => {
                                     let (d, b) = e.depth(&image)?;
-                                    backend = Some(b);
+                                    backend = Some((ModelId::Depth, b));
                                     Some(d)
                                 }
                                 (None, None) => None,
                             };
                             let with_depth = depth.as_ref().zip(depth_opts.as_ref());
                             let out = crate::engine::blur_background(&image, &matte, with_depth, kind, strength, grain);
-                            Ok(BlurResult { image: out, inputs: BlurInputs { source: image, matte, depth }, backend, took: t.elapsed() })
+                            Ok(BlurResult { image: out, inputs: BlurInputs { source: image, source_generation, matte, depth }, backend, took: t.elapsed() })
                         }),
                     },
                 });
@@ -504,8 +509,9 @@ struct Doc {
     tex: TextureHandle,
     orig_tex: Option<TextureHandle>,
     mask_tex: TextureHandle,
-    undo: Vec<RgbaImage>,
-    redo: Vec<RgbaImage>,
+    /// Earlier/later images with their versions, so caches keyed by version stay valid.
+    undo: Vec<(RgbaImage, u64)>,
+    redo: Vec<(RgbaImage, u64)>,
     dirty: bool,
 }
 
@@ -561,10 +567,15 @@ impl Doc {
 
     /// Replaces the image (any size). Masks, selection and cached results are reset.
     fn set_image(&mut self, img: RgbaImage) {
+        self.set_image_as(img, next_generation());
+    }
+
+    /// Replaces the image and gives it version `generation` (restored on undo/redo).
+    fn set_image_as(&mut self, img: RgbaImage, generation: u64) {
         // The mask always matches the image being replaced.
         let resized = img.dimensions() != self.mask.dimensions();
         self.image = img;
-        self.generation = next_generation();
+        self.generation = generation;
         self.points.clear();
         self.selection = None;
         let (w, h) = self.image.dimensions();
@@ -583,7 +594,7 @@ impl Doc {
 
     /// Applies an edit: the current image goes on the undo stack.
     fn commit(&mut self, img: RgbaImage) {
-        self.undo.push(std::mem::take(&mut self.image));
+        self.undo.push((std::mem::take(&mut self.image), self.generation));
         // Keep memory bounded: fewer steps for big images.
         let limit = (MAX_UNDO_BYTES / img.as_raw().len().max(1)).clamp(2, MAX_UNDO);
         while self.undo.len() > limit {
@@ -602,17 +613,17 @@ impl Doc {
     }
 
     fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo.pop() else { return false };
-        self.redo.push(std::mem::take(&mut self.image));
-        self.set_image(prev);
+        let Some((prev, g)) = self.undo.pop() else { return false };
+        self.redo.push((std::mem::take(&mut self.image), self.generation));
+        self.set_image_as(prev, g);
         self.dirty = true;
         true
     }
 
     fn redo(&mut self) -> bool {
-        let Some(next) = self.redo.pop() else { return false };
-        self.undo.push(std::mem::take(&mut self.image));
-        self.set_image(next);
+        let Some((next, g)) = self.redo.pop() else { return false };
+        self.undo.push((std::mem::take(&mut self.image), self.generation));
+        self.set_image_as(next, g);
         self.dirty = true;
         true
     }
@@ -849,7 +860,7 @@ struct MendApp {
     blur_dirty: bool,
     /// Last mouse-wheel change to a blur slider; applied once the wheel is still.
     blur_wheel_at: Option<Instant>,
-    /// Depth blur focus point (image pixels); `None` = focus on the subject.
+    /// Depth blur focus point, relative to the image (0..1); `None` = focus on the subject.
     blur_focus: Option<(f32, f32)>,
     /// The next click on the image sets `blur_focus`.
     picking_focus: bool,
@@ -1164,13 +1175,19 @@ impl MendApp {
             }
             Action::BlurBackground => {
                 let strength = self.s.blur_strength;
+                // E.g. a download finished after the slider went back to 0.
+                if strength <= 0.0 {
+                    return;
+                }
                 let kind = match self.s.blur_type {
                     BlurType::Gaussian => BlurKind::Gaussian,
                     BlurType::Lens => BlurKind::Lens,
                     BlurType::Motion => BlurKind::Motion { angle: self.s.blur_angle },
                     BlurType::Zoom => BlurKind::Zoom,
                 };
-                let depth_opts = self.s.blur_depth.then_some(DepthOptions { focus: self.blur_focus, dof: self.s.blur_dof });
+                let (iw, ih) = doc.image.dimensions();
+                let focus = self.blur_focus.map(|(u, v)| (u * iw as f32, v * ih as f32));
+                let depth_opts = self.s.blur_depth.then_some(DepthOptions { focus, dof: self.s.blur_dof });
                 let (job, text) = match &doc.blur_source {
                     // The current image is our blur result: re-blur its source.
                     Some((g, inp)) if *g == generation => (
@@ -1180,6 +1197,7 @@ impl MendApp {
                             depth: inp.depth.clone(),
                             depth_opts,
                             generation,
+                            source_generation: inp.source_generation,
                             kind,
                             strength,
                             grain: self.s.blur_grain,
@@ -1189,8 +1207,12 @@ impl MendApp {
                         if depth_opts.is_some() && inp.depth.is_none() { "Estimating depth…" } else { "Blurring…" },
                     ),
                     _ => {
-                        let matte = doc.matte.as_ref().filter(|(g, _)| *g == generation).map(|(_, m)| m.clone());
-                        let depth = None;
+                        // This image's analysis, from an earlier blur of it or a background removal.
+                        let earlier = doc.blur_source.as_ref().map(|(_, inp)| inp).filter(|inp| inp.source_generation == generation);
+                        let matte = earlier
+                            .map(|inp| inp.matte.clone())
+                            .or_else(|| doc.matte.as_ref().filter(|(g, _)| *g == generation).map(|(_, m)| m.clone()));
+                        let depth = earlier.and_then(|inp| inp.depth.clone());
                         let text = if matte.is_none() {
                             "Finding the subject…"
                         } else if depth_opts.is_some() && depth.is_none() {
@@ -1199,7 +1221,19 @@ impl MendApp {
                             "Blurring…"
                         };
                         (
-                            Job::Blur { image: doc.image.clone(), matte, depth, depth_opts, generation, kind, strength, grain: self.s.blur_grain, replace: false, device },
+                            Job::Blur {
+                                image: doc.image.clone(),
+                                matte,
+                                depth,
+                                depth_opts,
+                                generation,
+                                source_generation: generation,
+                                kind,
+                                strength,
+                                grain: self.s.blur_grain,
+                                replace: false,
+                                device,
+                            },
                             text,
                         )
                     }
@@ -1407,8 +1441,8 @@ impl MendApp {
                     self.image_job = false;
                     match result {
                         Ok(BlurResult { image: img, inputs, backend, took }) => {
-                            if let Some(b) = backend {
-                                self.backend = Some((ModelId::BiRefNet, b));
+                            if let Some(mb) = backend {
+                                self.backend = Some(mb);
                             }
                             let Some(doc) = &mut self.doc else { continue };
                             if doc.generation != generation {
@@ -1883,9 +1917,13 @@ impl MendApp {
 
     fn open_blur(&mut self) {
         self.blur_open = true;
-        // Start from "no blur"; moving the slider applies it.
-        self.s.blur_strength = 0.0;
         self.blur_dirty = false;
+        // Start from "no blur" (moving the slider applies it), unless the current image is a
+        // blur result: then the slider keeps the strength it was made with.
+        let applied = self.doc.as_ref().is_some_and(|d| d.blur_source.as_ref().is_some_and(|(g, _)| *g == d.generation));
+        if !applied {
+            self.s.blur_strength = 0.0;
+        }
     }
 
     fn blur_window(&mut self, ctx: &egui::Context) {
@@ -2270,7 +2308,8 @@ impl MendApp {
         {
             let ip = ((pos - img_rect.min) / v.zoom).to_pos2();
             if ip.x >= 0.0 && ip.y >= 0.0 && ip.x < size.x && ip.y < size.y {
-                self.blur_focus = Some((ip.x, ip.y));
+                // Stored relative to the image size, so it survives upscaling.
+                self.blur_focus = Some((ip.x / size.x, ip.y / size.y));
                 self.picking_focus = false;
                 self.blur_dirty = true;
                 focus_picked = true;
@@ -2280,7 +2319,7 @@ impl MendApp {
             && self.s.blur_depth
             && let Some((fx, fy)) = self.blur_focus
         {
-            let c = img_rect.min + vec2(fx, fy) * v.zoom;
+            let c = img_rect.min + vec2(fx * size.x, fy * size.y) * v.zoom;
             painter.circle_stroke(c, 10.0, Stroke::new(3.0, Color32::from_black_alpha(160)));
             painter.circle_stroke(c, 10.0, Stroke::new(1.5, Color32::from_rgb(255, 210, 60)));
             painter.line_segment([c - vec2(16.0, 0.0), c + vec2(16.0, 0.0)], Stroke::new(1.5, Color32::from_rgb(255, 210, 60)));
@@ -2398,6 +2437,61 @@ mod selftest {
         }
         if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "depth") {
             return step_depth(app, ctx, raw);
+        }
+        if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "blurflow") {
+            let sc = app.selftest.as_mut().unwrap();
+            sc.frame += 1;
+            ctx.request_repaint();
+            let idle = app.busy.is_none() && !app.blur_dirty && app.blur_wheel_at.is_none() && app.downloading.is_none();
+            let ready = idle && app.doc.is_some() && sc.frame > 30;
+            let stage = sc.stage;
+            let undo = app.doc.as_ref().map_or(0, |d| d.undo.len());
+            let applied = app.doc.as_ref().is_some_and(|d| d.blur_source.as_ref().is_some_and(|(g, _)| *g == d.generation));
+            let say = |app: &MendApp, label: &str| {
+                eprintln!("selftest: {label}: strength {}, undo {undo}, applied {applied}, status '{}'", app.s.blur_strength, app.status)
+            };
+            let mut next = true;
+            match stage {
+                0 if ready => {
+                    app.open_blur();
+                    app.s.blur_strength = 40.0;
+                    app.blur_dirty = true;
+                }
+                1 if ready => {
+                    say(app, "applied 40");
+                    app.blur_open = false;
+                    app.open_blur();
+                    say(app, "reopened");
+                    app.s.blur_grain = !app.s.blur_grain;
+                    app.blur_dirty = true;
+                }
+                2 if ready => {
+                    say(app, "grain toggled");
+                    app.s.blur_strength = 0.0;
+                    app.blur_dirty = true;
+                }
+                3 if ready => {
+                    say(app, "strength 0");
+                    app.s.blur_strength = 30.0;
+                    app.blur_dirty = true;
+                }
+                4 if ready => {
+                    say(app, "strength 30 again");
+                    app.undo();
+                    app.redo();
+                    app.s.blur_strength = 35.0;
+                    app.blur_dirty = true;
+                }
+                5 if ready => say(app, "undo+redo then 35"),
+                6 if ready => ctx.send_viewport_cmd(ViewportCommand::Close),
+                _ => next = false,
+            }
+            if next {
+                let sc = app.selftest.as_mut().unwrap();
+                sc.stage += 1;
+                sc.frame = 0;
+            }
+            return;
         }
         if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "wheel") {
             let sc = app.selftest.as_mut().unwrap();

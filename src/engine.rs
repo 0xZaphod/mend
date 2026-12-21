@@ -285,7 +285,18 @@ impl Engine {
         let mut out = full;
         for y in 0..ch {
             for x in 0..cw {
-                let edge = [x, y, cw - 1 - x, ch - 1 - y].into_iter().min().unwrap() as f32;
+                // Feather only from crop edges inside the image; at the image border the
+                // crop's matte is used as is.
+                let far = u32::MAX;
+                let edge = [
+                    if x0 > 0 { x } else { far },
+                    if y0 > 0 { y } else { far },
+                    if x1 < w { cw - 1 - x } else { far },
+                    if y1 < h { ch - 1 - y } else { far },
+                ]
+                .into_iter()
+                .min()
+                .unwrap() as f32;
                 let t = (edge / feather).min(1.0);
                 let p = out.get_pixel_mut(x0 + x, y0 + y);
                 p.0[0] = (p.0[0] as f32 * (1.0 - t) + detail.get_pixel(x, y).0[0] as f32 * t).round() as u8;
@@ -316,7 +327,9 @@ impl Engine {
         let backend = self.load(ModelId::Depth)?;
         let sessions = &mut self.sessions.get_mut(&ModelId::Depth).expect("loaded").0;
         let (w, h) = image.dimensions();
-        let s = 518.0 / w.min(h).max(1) as f32;
+        // Short side 518 as trained, but cap the long side too: attention memory grows
+        // with the square of the token count, so panoramas would need many GB.
+        let s = (518.0 / w.min(h).max(1) as f32).min(1036.0 / w.max(h).max(1) as f32);
         let m14 = |v: f32| ((v / 14.0).round() as u32).max(1) * 14;
         let (rw, rh) = (m14(w as f32 * s), m14(h as f32 * s));
         let px = normalized_nchw(image, rw, rh, IMAGENET_MEAN, IMAGENET_STD);
@@ -768,7 +781,7 @@ pub fn blur_background(
     let has_subject = alpha.iter().any(|&a| a > 0.5);
 
     let alpha = if has_subject { refine_matte(&alpha, &luma, w as usize, h as usize) } else { alpha };
-    let fg = if has_subject { decontaminate(&lin, &alpha, w as usize, h as usize) } else { lin.clone() };
+    let fg = if has_subject { decontaminate_edges(&lin, &alpha, w as usize, h as usize) } else { lin.clone() };
 
     // Signed defocus per pixel: -1 = farthest blur, 0 = sharp, +1 = nearest blur.
     let defocus: Vec<f32> = match depth {
@@ -851,40 +864,58 @@ pub fn blur_background(
     let sigma = if grain { estimate_noise(&luma, wu, h as usize) } else { 0.0 };
 
     // Composite back to front and convert to sRGB, in parallel row bands.
+    // Weights per pixel: the sharp slice (in-focus background + subject) occludes the far
+    // slices, far slices are summed (a pixel's weight is split between neighbouring
+    // slices, so stacking them with "over" would let the fill leak through), the fill
+    // only takes what nothing else covers, and near slices go on top of it all.
     let composite = |i: usize| -> [f32; 3] {
         let (x, y) = ((i % wu) as u32, (i / wu) as u32);
-        let mut px: [f32; 3] = match &fallback {
+        let fill: [f32; 3] = match &fallback {
             Some(f) => f.sample(x, y),
             None => std::array::from_fn(|c| lin[c][i]),
         };
-        let mut over = |col: [f32; 3], cov: f32| {
-            for c in 0..3 {
-                px[c] = col[c] * cov + px[c] * (1.0 - cov);
-            }
-        };
+        // Per side: coverage-weighted colour, and two coverage measures: the union of what
+        // spreads in from each slice (1 - Π(1 - cov)), and this pixel's own share of that
+        // side. Coverage from different slices overlaps, so summing it would overstate it;
+        // but a pixel split between two slices of the same side is fully covered.
+        let (mut far_s, mut far_c, mut far_u, mut near_s, mut near_c, mut near_u) = ([0f32; 3], 0f32, 1f32, [0f32; 3], 0f32, 1f32);
         for (j, f) in &fields {
-            if *j < 0
-                && let Some(f) = f
-            {
-                over(f.sample(x, y), f.coverage(x, y));
+            if let Some(f) = f {
+                let cov = f.coverage(x, y);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let col = f.sample(x, y);
+                let (sum, c, u) = if *j < 0 { (&mut far_s, &mut far_c, &mut far_u) } else { (&mut near_s, &mut near_c, &mut near_u) };
+                for k in 0..3 {
+                    sum[k] += col[k] * cov;
+                }
+                *c += cov;
+                *u *= 1.0 - cov;
             }
         }
-        // Sharp slice at full resolution: in-focus background plus the subject.
-        let m0 = membership(i, 0);
-        let a = alpha[i];
-        let sharp_cov = (m0 + a).min(1.0);
-        if sharp_cov > 0.0 {
-            // Sharp parts use the unexpanded values, so they come out exactly as they were.
-            let col: [f32; 3] = std::array::from_fn(|c| (lin[c][i] * m0 + fg[c][i] * a) / (m0 + a));
-            over(col, sharp_cov);
-        }
-        for (j, f) in &fields {
-            if *j > 0
-                && let Some(f) = f
-            {
-                over(f.sample(x, y), f.coverage(x, y));
+        let own = |js: std::ops::RangeInclusive<i32>| js.map(|j| membership(i, j)).sum::<f32>();
+        let far_cov = (1.0 - far_u).max(own(-l..=-1));
+        let near_cov = (1.0 - near_u).max(own(1..=l));
+        let (m0, a) = (membership(i, 0), alpha[i]);
+        let sharp_w = (m0 + a).min(1.0);
+        // Sharp parts use the unexpanded values, so they come out exactly as they were.
+        let sharp: [f32; 3] = if m0 + a > 0.0 { std::array::from_fn(|c| (lin[c][i] * m0 + fg[c][i] * a) / (m0 + a)) } else { [0.0; 3] };
+        let near_w = near_cov.min(1.0);
+        let far_w = far_cov.min(1.0 - sharp_w).max(0.0);
+        let fill_w = (1.0 - sharp_w - far_w - near_w).max(0.0);
+        let den = sharp_w + far_w + fill_w;
+        let back: [f32; 3] = std::array::from_fn(|c| {
+            if den <= 0.0 {
+                return fill[c];
             }
-        }
+            let far = if far_c > 0.0 { far_s[c] / far_c } else { 0.0 };
+            (sharp[c] * sharp_w + far * far_w + fill[c] * fill_w) / den
+        });
+        let px: [f32; 3] = std::array::from_fn(|c| {
+            let near = if near_c > 0.0 { near_s[c] / near_c } else { 0.0 };
+            near * near_w + back[c] * (1.0 - near_w)
+        });
         // Like a sensor: anything brighter than white clips.
         px.map(|v| v.min(1.0))
     };
@@ -940,6 +971,39 @@ fn refine_matte(alpha: &[f32], guide: &[f32], w: usize, h: usize) -> Vec<f32> {
     }
     let (ma, mb) = (boxf(&a), boxf(&b));
     (0..w * h).map(|i| (ma[i] * guide[i] + mb[i]).clamp(0.0, 1.0)).collect()
+}
+
+/// `decontaminate` on the bounding box of the subject's soft edge only (plus the blur
+/// radius it needs): everywhere else the result would be the pixel itself, and running
+/// it on the whole photo costs several full-resolution planes.
+fn decontaminate_edges(lin: &Planes, alpha: &[f32], w: usize, h: usize) -> Planes {
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    for (i, &a) in alpha.iter().enumerate() {
+        if a > 0.002 && a < 0.998 {
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+    }
+    let mut out = lin.clone();
+    if x0 > x1 {
+        return out;
+    }
+    let pad = w.max(h) / 40 + 4;
+    let (x0, y0) = (x0.saturating_sub(pad), y0.saturating_sub(pad));
+    let (x1, y1) = ((x1 + pad + 1).min(w), (y1 + pad + 1).min(h));
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let crop = |v: &[f32]| -> Vec<f32> { (y0..y1).flat_map(|y| v[y * w + x0..y * w + x1].iter().copied()).collect() };
+    let lin_c: Planes = std::array::from_fn(|c| crop(&lin[c]));
+    let f = decontaminate(&lin_c, &crop(alpha), cw, ch);
+    for c in 0..3 {
+        for y in 0..ch {
+            out[c][(y0 + y) * w + x0..(y0 + y) * w + x1].copy_from_slice(&f[c][y * cw..(y + 1) * cw]);
+        }
+    }
+    out
 }
 
 /// Foreground colour estimation by blur fusion (Germer et al. 2020): in edge pixels the
@@ -1186,26 +1250,41 @@ fn fill_invalid(colour: &mut [Vec<f32>], valid: &mut [bool], w: usize, h: usize)
         }
         levels.push((nw, nh, c, n));
     }
-    // Pull: from the coarsest level down, cells without data take their parent's mean.
+    // Normalise every level to mean colours.
+    for (_, _, c, n) in levels.iter_mut() {
+        for (ci, ni) in c.iter_mut().zip(n.iter_mut()) {
+            if *ni > 0.0 {
+                *ci = ci.map(|v| v / *ni);
+                *ni = 1.0;
+            }
+        }
+    }
+    // Pull: from the coarsest level down, cells without data take their parent level's
+    // colour, interpolated bilinearly (nearest-parent copying would leave square blocks).
     for li in (0..levels.len() - 1).rev() {
-        let (upper, lower) = levels.split_at_mut(li + 1);
-        let (cw, ch, cc, cn) = &mut lower[0];
-        let (cw, ch) = (*cw, *ch);
-        let (pw, _, pc, pn) = &upper[0];
-        for y in 0..ch {
-            for x in 0..cw {
-                let i = y * cw + x;
-                if cn[i] <= 0.0 {
-                    let j = (y / 2) * pw + x / 2;
-                    if pn[j] > 0.0 {
-                        cc[i] = pc[j].map(|v| v / pn[j]);
-                        cn[i] = 1.0;
-                    }
-                } else {
-                    let m = cn[i];
-                    cc[i] = cc[i].map(|v| v / m);
-                    cn[i] = 1.0;
+        let (lower, upper) = levels.split_at_mut(li + 1);
+        let (cw, ch, cc, cn) = &mut lower[li];
+        let (pw, ph, pc, _) = &upper[0];
+        let (pw, ph) = (*pw, *ph);
+        for y in 0..*ch {
+            for x in 0..*cw {
+                let i = y * *cw + x;
+                if cn[i] > 0.0 {
+                    continue;
                 }
+                // Centre of this cell in parent coordinates.
+                let fx = ((x as f32 + 0.5) / 2.0 - 0.5).clamp(0.0, (pw - 1) as f32);
+                let fy = ((y as f32 + 0.5) / 2.0 - 0.5).clamp(0.0, (ph - 1) as f32);
+                let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
+                let (x1, y1) = ((x0 + 1).min(pw - 1), (y0 + 1).min(ph - 1));
+                let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+                let at = |xx: usize, yy: usize| pc[yy * pw + xx];
+                cc[i] = std::array::from_fn(|k| {
+                    let a = at(x0, y0)[k] * (1.0 - tx) + at(x1, y0)[k] * tx;
+                    let b = at(x0, y1)[k] * (1.0 - tx) + at(x1, y1)[k] * tx;
+                    a * (1.0 - ty) + b * ty
+                });
+                cn[i] = 1.0;
             }
         }
     }
