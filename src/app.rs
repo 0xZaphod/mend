@@ -638,12 +638,15 @@ struct MendApp {
     space_down: bool,
     export_open: bool,
     mask_export_open: bool,
+    models_open: bool,
     tool: Tool,
     /// Action waiting for its model download.
     pending: Option<Action>,
     /// Image generation the worker has SAM embeddings for.
     sam_generation: Option<u64>,
     select_in_flight: u32,
+    /// An inpaint / matte / upscale job is running; its result applies to the open image.
+    image_job: bool,
     checker: Option<TextureHandle>,
     ctx: egui::Context,
     title: String,
@@ -675,10 +678,12 @@ impl MendApp {
             space_down: false,
             export_open: false,
             mask_export_open: false,
+            models_open: false,
             tool: Tool::Brush,
             pending: None,
             sam_generation: None,
             select_in_flight: 0,
+            image_job: false,
             checker: None,
             ctx: cc.egui_ctx.clone(),
             title: String::new(),
@@ -712,7 +717,7 @@ impl MendApp {
 
     fn open(&mut self, ctx: &egui::Context, path: &Path) {
         // A running job's result would otherwise land on the newly opened image.
-        if self.busy.is_some() || self.select_in_flight > 0 {
+        if self.image_job || self.select_in_flight > 0 {
             self.error = Some("Wait for the current task to finish, then open the image again.".into());
             return;
         }
@@ -864,6 +869,7 @@ impl MendApp {
             return;
         }
         self.busy = Some(format!("Removing with {}…", self.s.model.info().name));
+        self.image_job = true;
         let _ = self.jobs.send(Job::Inpaint {
             image: doc.image.clone(),
             mask: doc.inpaint_mask(),
@@ -912,6 +918,7 @@ impl MendApp {
                     return;
                 }
                 self.busy = Some("Finding the subject…".into());
+                self.image_job = true;
                 let _ = self.jobs.send(Job::Matte { image: doc.image.clone(), generation: doc.generation, purpose, device });
             }
             Action::Upscale(factor) => {
@@ -928,6 +935,7 @@ impl MendApp {
                     return;
                 }
                 self.busy = Some(format!("Upscaling {factor}×…"));
+                self.image_job = true;
                 let _ = self.jobs.send(Job::Upscale { image: doc.image.clone(), model: self.s.upscaler, factor, device });
             }
         }
@@ -1004,6 +1012,7 @@ impl MendApp {
                 }
                 Event::Inpainted(r) => {
                     self.busy = None;
+                    self.image_job = false;
                     match r {
                         Ok((img, b, took)) => {
                             self.backend = Some((self.s.model, b));
@@ -1043,6 +1052,7 @@ impl MendApp {
                 }
                 Event::Matted { generation, purpose, result } => {
                     self.busy = None;
+                    self.image_job = false;
                     match result {
                         Ok((matte, b, took)) => {
                             self.backend = Some((ModelId::BiRefNet, b));
@@ -1070,6 +1080,7 @@ impl MendApp {
                 }
                 Event::Upscaled(r) => {
                     self.busy = None;
+                    self.image_job = false;
                     match r {
                         Ok((img, b, took)) => {
                             self.backend = Some((self.s.upscaler, b));
@@ -1327,6 +1338,7 @@ impl eframe::App for MendApp {
             });
         self.export_window(&ctx);
         self.mask_export_window(&ctx);
+        self.models_window(&ctx);
         self.error_window(&ctx);
         if self.busy.is_some() || self.downloading.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -1405,7 +1417,7 @@ impl MendApp {
             self.set_tool(&ctx, tool);
         }
         if self.tool == Tool::Brush {
-            ui.add(egui::Slider::new(&mut self.s.brush, 4.0..=400.0).logarithmic(true).suffix(" px"))
+            ui.add(egui::Slider::new(&mut self.s.brush, 4.0..=400.0).logarithmic(true).fixed_decimals(0).suffix(" px"))
                 .on_hover_text("Brush size (mouse wheel, [ and ])");
         }
         let prev_color = self.s.mask_color;
@@ -1487,7 +1499,93 @@ impl MendApp {
                 self.warm_up();
             }
             ui.label("Device");
+            if ui.button("Models…").on_hover_text("Choose, download or delete models").clicked() {
+                self.models_open = !self.models_open;
+            }
         });
+    }
+
+    /// Every model grouped by what it does: which one is used, download state, licence.
+    fn models_table(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        for kind in Kind::ALL {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(kind.label()).strong());
+            for m in ModelId::of_kind(kind) {
+                ui.horizontal(|ui| {
+                    let chosen = match kind {
+                        Kind::Inpaint => Some(&mut self.s.model),
+                        Kind::Upscale => Some(&mut self.s.upscaler),
+                        _ => None,
+                    };
+                    match chosen {
+                        Some(sel) => {
+                            let before = *sel;
+                            ui.radio_value(sel, m.id, egui::RichText::new(m.name).strong());
+                            if kind == Kind::Inpaint && *sel != before {
+                                self.backend = None;
+                                self.warm_up();
+                            }
+                        }
+                        None => {
+                            ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+                            ui.label(egui::RichText::new(m.name).strong());
+                        }
+                    }
+                    ui.weak(format!("{} · {}", m.blurb, m.licence));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if models::is_downloaded(m.id) {
+                            let in_use = self.busy.is_some() || self.downloading.is_some();
+                            if ui.add_enabled(!in_use, egui::Button::new("Delete")).on_hover_text("Free the disk space; it downloads again when needed").clicked() {
+                                match models::delete(m.id) {
+                                    Ok(()) => {
+                                        self.status = format!("Deleted {}", m.name);
+                                        if m.id == ModelId::Sam {
+                                            self.sam_generation = None;
+                                        }
+                                    }
+                                    Err(e) => self.error = Some(format!("{e:#}")),
+                                }
+                            }
+                            ui.label("Ready");
+                        } else {
+                            match self.downloading {
+                                Some((d, p)) if d == m.id => {
+                                    ui.add(egui::ProgressBar::new(p).desired_width(120.0).show_percentage());
+                                }
+                                _ => {
+                                    let mb = m.download_size() as f32 / 1e6;
+                                    if ui.add_enabled(self.downloading.is_none(), egui::Button::new(format!("Download {mb:.0} MB"))).clicked() {
+                                        self.start_download(&ctx, m.id);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    fn models_window(&mut self, ctx: &egui::Context) {
+        if !self.models_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Models")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(640.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(640.0);
+                ui.weak(format!("Stored in {}", models::models_dir().display()));
+                self.models_table(ui);
+            });
+        if !open {
+            self.models_open = false;
+        }
     }
 
     fn download_widget(&mut self, ui: &mut egui::Ui, id: ModelId) {
@@ -1567,20 +1665,9 @@ impl MendApp {
             ui.add_space(6.0);
             ui.weak(if hovering { "Drop to open" } else { "…or drop an image onto the window" });
             ui.add_space(24.0);
-            ui.label(egui::RichText::new("Models").strong());
-            ui.weak("Each downloads once, the first time you use it.");
-            for m in models::MODELS {
-                ui.horizontal(|ui| {
-                    // Centre each row manually.
-                    ui.add_space((ui.available_width() - 520.0).max(0.0) / 2.0);
-                    ui.label(egui::RichText::new(m.name).strong()).on_hover_text(format!("Licence: {}", m.licence));
-                    ui.weak(m.blurb);
-                    if models::is_downloaded(m.id) {
-                        ui.label("ready");
-                    } else {
-                        self.download_widget(ui, m.id);
-                    }
-                });
+            ui.weak("Models download once, the first time a feature needs them.");
+            if ui.button("Models…").clicked() {
+                self.models_open = true;
             }
         });
     }
@@ -1780,6 +1867,18 @@ mod selftest {
         }
         if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "tools") {
             return step_tools(app, ctx, raw);
+        }
+        if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "models") {
+            let sc = app.selftest.as_mut().unwrap();
+            sc.frame += 1;
+            ctx.request_repaint();
+            match sc.frame {
+                20 => app.models_open = true,
+                60 => shot(ctx, sc.out.join("m1-models.png")),
+                70 => ctx.send_viewport_cmd(ViewportCommand::Close),
+                _ => {}
+            }
+            return;
         }
         let Some(sc) = app.selftest.as_mut() else { return };
         sc.frame += 1;

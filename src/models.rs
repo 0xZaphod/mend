@@ -232,6 +232,32 @@ pub fn is_downloaded(id: ModelId) -> bool {
     })
 }
 
+/// Removes a model's files to free disk space.
+pub fn delete(id: ModelId) -> Result<()> {
+    let info = id.info();
+    let dir = model_dir(id);
+    if info.dir.is_empty() {
+        for d in info.downloads {
+            let _ = std::fs::remove_file(dir.join(d.file));
+        }
+    } else if dir.exists() {
+        std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+impl Kind {
+    pub const ALL: [Kind; 4] = [Kind::Inpaint, Kind::Segment, Kind::Matte, Kind::Upscale];
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Inpaint => "Object removal",
+            Kind::Segment => "Click to select (Select tool)",
+            Kind::Matte => "Background removal (Image menu)",
+            Kind::Upscale => "Upscaling (Image menu)",
+        }
+    }
+}
+
 /// Downloads every missing file of a model, reporting `(bytes_done, bytes_total)` over
 /// all of them. Each file's SHA-256 is verified before it is moved into place, so a
 /// partial or corrupt file is never used.
