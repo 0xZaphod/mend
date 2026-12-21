@@ -9,7 +9,7 @@ Remove unwanted objects from photos: paint over them and an inpainting model fil
 
 Open or drop an image, paint over what should go (or press `S` and click an object; Shift+click excludes, Enter removes), release the mouse. Scroll changes the brush size, Ctrl+scroll zooms, Space+drag (or right/middle-drag) pans, hold `C` to compare with the original, `Ctrl+Z` undoes. On Linux, Mend runs through XWayland so images can be dragged in; `MEND_WAYLAND=1` uses native Wayland instead (no drag and drop). The colour swatch next to the brush sets the overlay colour and opacity. Export… (`Ctrl+Shift+E`) picks PNG, JPEG (quality) or lossless WebP, output size and transparency handling; `Ctrl+S` re-exports to the same file.
 
-**Models…** (toolbar) lists every model by feature: choose the inpainting model and upscaler, download or delete models. The Image menu removes or blurs the background (Gaussian, lens, motion or zoom blur, with a strength slider), upscales 2× or 4×, and exports a greyscale mask PNG for darktable's *external raster mask* module.
+**Models…** (toolbar) lists every model by feature: choose the inpainting model and upscaler, download or delete models. The **Background** menu removes or blurs the background (Gaussian, lens, motion or zoom; the blur applies as you move the strength slider) and exports a greyscale mask PNG for darktable's *external raster mask* module. **Upscale** enlarges 2× or 4×.
 
 Headless: `mend inpaint | segment | remove-bg | blur-bg | upscale | download`; see `mend --help`.
 

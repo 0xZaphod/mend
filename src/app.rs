@@ -737,6 +737,8 @@ struct MendApp {
     mask_export_open: bool,
     models_open: bool,
     blur_open: bool,
+    /// Blur settings changed and should be (re)applied when idle.
+    blur_dirty: bool,
     tool: Tool,
     /// Action waiting for its model download.
     pending: Option<Action>,
@@ -780,6 +782,7 @@ impl MendApp {
             mask_export_open: false,
             models_open: false,
             blur_open: false,
+            blur_dirty: false,
             tool: Tool::Brush,
             pending: None,
             sam_generation: None,
@@ -1658,40 +1661,38 @@ impl MendApp {
         }
         ui.separator();
 
+        let dl = |id: ModelId| {
+            if models::is_downloaded(id) { String::new() } else { format!("  (downloads {:.0} MB)", id.info().download_size() as f32 / 1e6) }
+        };
         ui.add_enabled_ui(has_doc && self.busy.is_none(), |ui| {
-            ui.menu_button("Image", |ui| {
-                let dl = |id: ModelId| {
-                    if models::is_downloaded(id) { String::new() } else { format!("  (downloads {:.0} MB)", id.info().download_size() as f32 / 1e6) }
-                };
-                if ui.button(format!("Remove background{}", dl(ModelId::BiRefNet))).clicked() {
+            ui.menu_button("Background", |ui| {
+                if ui.button(format!("Remove{}", dl(ModelId::BiRefNet))).on_hover_text("Make everything but the subject transparent").clicked() {
                     self.request(&ctx, Action::Cutout);
                     ui.close();
                 }
-                if ui.button(format!("Blur background…{}", dl(ModelId::BiRefNet))).clicked() {
-                    self.blur_open = true;
+                if ui.button(format!("Blur…{}", dl(ModelId::BiRefNet))).on_hover_text("Blur everything but the subject").clicked() {
+                    self.open_blur();
                     ui.close();
                 }
-                ui.separator();
-                let up = self.s.upscaler;
-                if ui.button(format!("Upscale 2×{}", dl(up))).clicked() {
-                    self.request(&ctx, Action::Upscale(2));
-                    ui.close();
-                }
-                if ui.button(format!("Upscale 4×{}", dl(up))).clicked() {
-                    self.request(&ctx, Action::Upscale(4));
-                    ui.close();
-                }
-                ui.horizontal(|ui| {
-                    ui.weak("Upscaler");
-                    for m in ModelId::of_kind(Kind::Upscale) {
-                        ui.radio_value(&mut self.s.upscaler, m.id, if m.id == ModelId::EsrganFast { "Fast" } else { "Sharper" })
-                            .on_hover_text(m.blurb);
-                    }
-                });
                 ui.separator();
                 if ui.button("Export mask for darktable…").clicked() {
                     self.mask_export_open = true;
                     ui.close();
+                }
+            });
+            ui.menu_button("Upscale", |ui| {
+                let up = self.s.upscaler;
+                if ui.button(format!("2×{}", dl(up))).clicked() {
+                    self.request(&ctx, Action::Upscale(2));
+                    ui.close();
+                }
+                if ui.button(format!("4×{}", dl(up))).clicked() {
+                    self.request(&ctx, Action::Upscale(4));
+                    ui.close();
+                }
+                ui.separator();
+                for m in ModelId::of_kind(Kind::Upscale) {
+                    ui.radio_value(&mut self.s.upscaler, m.id, if m.id == ModelId::EsrganFast { "Fast" } else { "Sharper" }).on_hover_text(m.blurb);
                 }
             });
         });
@@ -1715,13 +1716,19 @@ impl MendApp {
         });
     }
 
+    fn open_blur(&mut self) {
+        self.blur_open = true;
+        // Start from "no blur"; moving the slider applies it.
+        self.s.blur_strength = 0.0;
+        self.blur_dirty = false;
+    }
+
     fn blur_window(&mut self, ctx: &egui::Context) {
         if !self.blur_open {
             return;
         }
         let applied = self.doc.as_ref().is_some_and(|d| d.blur_source.as_ref().is_some_and(|(g, _, _)| *g == d.generation));
         let mut open = true;
-        let mut apply = false;
         egui::Window::new("Blur background")
             .open(&mut open)
             .collapsible(false)
@@ -1736,35 +1743,38 @@ impl MendApp {
                 });
                 let mut changed = self.s.blur_type != before;
                 let release = |r: &egui::Response| r.drag_stopped() || (r.changed() && !r.dragged());
-                let r = ui.add(egui::Slider::new(&mut self.s.blur_strength, 1.0..=100.0).fixed_decimals(0).text("Strength"));
+                let r = ui.add(egui::Slider::new(&mut self.s.blur_strength, 0.0..=100.0).fixed_decimals(0).text("Strength"));
                 changed |= release(&r);
                 if self.s.blur_type == BlurType::Motion {
                     let r = ui.add(egui::Slider::new(&mut self.s.blur_angle, -90.0..=90.0).fixed_decimals(0).suffix("°").text("Angle"));
                     changed |= release(&r);
                 }
-                // Once applied, re-render whenever a setting is changed.
-                if applied && changed {
-                    apply = true;
+                if changed {
+                    self.blur_dirty = true;
                 }
-                ui.weak("Keeps the subject sharp and blurs the rest.\nStrength scales with image size.");
-                ui.horizontal(|ui| {
-                    let busy = self.busy.is_some();
-                    if ui.add_enabled(!busy, egui::Button::new(if applied { "Re-apply" } else { "Apply" })).clicked() {
-                        apply = true;
-                    }
-                    if ui.button("Close").clicked() {
-                        self.blur_open = false;
-                    }
-                });
+                ui.weak("Keeps the subject sharp and blurs the rest; applies when\nyou release the slider. Strength scales with image size.");
                 if applied {
-                    ui.weak("Ctrl+Z returns to the unblurred image.");
+                    ui.weak("Set strength to 0 (or Ctrl+Z) to undo the blur.");
                 }
             });
         if !open {
             self.blur_open = false;
         }
-        if apply && self.busy.is_none() {
-            self.request(ctx, Action::BlurBackground);
+        // Apply once idle, so a change made while a blur is rendering isn't lost.
+        if self.blur_dirty && self.busy.is_none() {
+            self.blur_dirty = false;
+            if self.s.blur_strength > 0.0 {
+                self.request(ctx, Action::BlurBackground);
+            } else if applied
+                && let Some(doc) = &mut self.doc
+            {
+                // Back to 0: return to the unblurred image.
+                doc.undo();
+                self.status = "Blur removed".into();
+            }
+        }
+        if self.blur_dirty {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
@@ -2313,26 +2323,34 @@ mod selftest {
                 next(app);
             }
             9 if idle && frame > 5 => {
+                // Through the blur window: opening resets to 0, moving the slider applies.
+                app.open_blur();
                 app.s.blur_type = BlurType::Lens;
                 app.s.blur_strength = 40.0;
-                app.request(ctx, Action::BlurBackground);
+                app.blur_dirty = true;
                 next(app);
             }
-            10 if idle && frame > 10 => {
+            10 if idle && !app.blur_dirty && frame > 10 => {
                 info(app, "lens blur");
                 shot(ctx, out.join("t5-lens.png"));
                 // Changing the type re-renders from the source (replace, no new undo step).
                 app.s.blur_type = BlurType::Motion;
                 app.s.blur_angle = 20.0;
-                app.request(ctx, Action::BlurBackground);
+                app.blur_dirty = true;
                 next(app);
             }
-            11 if idle && frame > 10 => {
+            11 if idle && !app.blur_dirty && frame > 10 => {
                 info(app, "motion blur");
                 shot(ctx, out.join("t6-motion.png"));
+                app.s.blur_strength = 0.0;
+                app.blur_dirty = true;
                 next(app);
             }
-            12 if frame > 10 => ctx.send_viewport_cmd(ViewportCommand::Close),
+            12 if idle && !app.blur_dirty && frame > 5 => {
+                info(app, "strength 0");
+                next(app);
+            }
+            13 if frame > 10 => ctx.send_viewport_cmd(ViewportCommand::Close),
             _ => {}
         }
     }

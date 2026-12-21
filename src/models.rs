@@ -252,8 +252,8 @@ impl Kind {
         match self {
             Kind::Inpaint => "Object removal",
             Kind::Segment => "Click to select (Select tool)",
-            Kind::Matte => "Background removal and blur (Image menu)",
-            Kind::Upscale => "Upscaling (Image menu)",
+            Kind::Matte => "Background removal and blur (Background menu)",
+            Kind::Upscale => "Upscaling (Upscale menu)",
         }
     }
 }
