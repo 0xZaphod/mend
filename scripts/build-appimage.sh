@@ -40,12 +40,20 @@ RUN
 chmod 0755 "$APPDIR/AppRun"
 chmod -R a+rX "$APPDIR"
 
+# Tells AppImage update tools where new versions are: the .zsync of the latest release.
+UPDATE_INFO="gh-releases-zsync|0xZaphod|mend|latest|Mend-*-${ARCH}.AppImage.zsync"
+
+# Build under the final name (the .zsync records it) in a temporary directory, then move
+# into place: overwriting the file directly would crash (SIGBUS) any copy of the
+# AppImage that is currently running from it.
 mkdir -p dist
-# Build to a temp file and rename it into place: overwriting the file in place would
-# crash (SIGBUS) any copy of the AppImage that is currently running from it.
-TMP_OUT="$OUT.tmp"
-rm -f "$TMP_OUT"
+ROOT="$PWD"
+NAME="$(basename "$OUT")"
+TMP_DIR="$(mktemp -d "$ROOT/dist/.build.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
 # --appimage-extract-and-run: works without FUSE (containers, CI).
-ARCH="$ARCH" "$AIT" --appimage-extract-and-run "$APPDIR" "$TMP_OUT"
-mv -f "$TMP_OUT" "$OUT"
+(cd "$TMP_DIR" && ARCH="$ARCH" "$AIT" --appimage-extract-and-run -u "$UPDATE_INFO" "$ROOT/$APPDIR" "$NAME")
+mv -f "$TMP_DIR/$NAME" "$OUT"
+# appimagetool generates it when given update information (it bundles zsyncmake).
+mv -f "$TMP_DIR/$NAME.zsync" "$OUT.zsync"
 echo "Built $OUT"

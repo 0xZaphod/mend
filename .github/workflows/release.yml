@@ -44,6 +44,7 @@ jobs:
         if: matrix.name == 'linux'
         run: |
           ./scripts/build-appimage.sh
+          test -f dist/*.zsync
           cargo packager --release --formats deb
 
       - name: Package (Windows installer)
@@ -59,6 +60,7 @@ jobs:
           name: mend-${{ matrix.name }}
           path: |
             dist/*.AppImage
+            dist/*.zsync
             dist/*.deb
             dist/*.exe
             dist/*.dmg
@@ -70,6 +72,7 @@ jobs:
         with:
           files: |
             dist/*.AppImage
+            dist/*.zsync
             dist/*.deb
             dist/*.exe
             dist/*.dmg
