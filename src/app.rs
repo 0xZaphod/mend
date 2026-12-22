@@ -3,6 +3,7 @@
 use crate::engine::{Backend, BlurKind, DepthMap, DepthOptions, Device, Engine, SamPoint};
 use crate::imgio;
 use crate::models::{self, Kind, ModelId};
+use crate::update::{self, Update};
 use anyhow::Result;
 use eframe::egui::{
     self, Align2, Color32, ColorImage, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, TextureHandle,
@@ -88,6 +89,8 @@ struct Settings {
     upscaler: ModelId,
     mask_export: MaskExportOptions,
     /// Background blur strength, 1–100.
+    /// Ask GitHub for a newer version at startup.
+    check_updates: bool,
     blur_strength: f32,
     blur_type: BlurType,
     /// Blur by estimated distance instead of uniformly behind the subject.
@@ -140,6 +143,7 @@ impl Default for Settings {
             export: ExportOptions::default(),
             upscaler: ModelId::EsrganFast,
             mask_export: MaskExportOptions::default(),
+            check_updates: true,
             blur_strength: 30.0,
             blur_type: BlurType::Lens,
             blur_angle: 0.0,
@@ -373,6 +377,15 @@ enum FileDialog {
     Mask(GrayImage),
 }
 
+/// A newer version and what's happening with it.
+#[derive(Clone, Copy, PartialEq)]
+enum UpdateState {
+    Available,
+    Downloading(f32),
+    /// In place; used from the next start.
+    Installed,
+}
+
 /// Something that would discard unsaved edits.
 #[derive(Clone)]
 enum Leave {
@@ -400,6 +413,10 @@ enum Event {
     Upscaled { generation: u64, result: JobResult<(RgbaImage, Backend, Duration)> },
     /// The worker panicked; all job state must be reset.
     WorkerFailed(String),
+    /// `manual`: the user asked, so report failure and "up to date" too.
+    UpdateChecked { manual: bool, result: JobResult<Option<Update>> },
+    UpdateProgress(f32),
+    UpdateInstalled(JobResult<()>),
     /// The user closed a file dialog (`None` = cancelled).
     FilePicked(FileDialog, Option<PathBuf>),
     /// Result, the source it was made from and its matte (to re-blur at another strength).
@@ -942,6 +959,9 @@ struct MendApp {
     #[cfg(target_os = "linux")]
     launch_token: Option<crate::activate::Announcement>,
     frames: u64,
+    update: Option<(Update, UpdateState)>,
+    update_checking: bool,
+    about_open: bool,
     /// Image given on the command line, opened in the first frame.
     initial: Option<PathBuf>,
     /// File dialog to show at the end of this frame, and whether one is showing.
@@ -999,6 +1019,9 @@ impl MendApp {
             #[cfg(target_os = "linux")]
             launch_token: None,
             frames: 0,
+            update: None,
+            update_checking: false,
+            about_open: false,
             initial: None,
             dialog_request: None,
             dialog_open: false,
@@ -1675,6 +1698,32 @@ impl MendApp {
                         Err(e) => self.error = Some(e),
                     }
                 }
+                Event::UpdateChecked { manual, result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(Some(u)) => self.update = Some((u, UpdateState::Available)),
+                        Ok(None) if manual => self.status = format!("Mend {} is up to date", update::current_version()),
+                        Ok(None) => {}
+                        Err(e) if manual => self.error = Some(format!("Couldn't check for updates: {e}")),
+                        Err(e) => log::warn!("update check failed: {e}"),
+                    }
+                }
+                Event::UpdateProgress(p) => {
+                    if let Some((_, s)) = &mut self.update {
+                        *s = UpdateState::Downloading(p);
+                    }
+                }
+                Event::UpdateInstalled(result) => {
+                    if let Some((u, s)) = &mut self.update {
+                        match result {
+                            Ok(()) => *s = UpdateState::Installed,
+                            Err(e) => {
+                                *s = UpdateState::Available;
+                                self.error = Some(format!("Couldn't update: {e}\n\nYou can download it from {}", u.url));
+                            }
+                        }
+                    }
+                }
                 Event::FilePicked(kind, path) => self.file_picked(ctx, kind, path),
                 Event::WorkerFailed(msg) => {
                     self.busy = None;
@@ -1932,6 +1981,9 @@ impl eframe::App for MendApp {
                 ctx.request_repaint();
             }
         }
+        if self.frames == 1 && self.s.check_updates && !self.scripted() {
+            self.check_updates(false);
+        }
         if let Some(p) = self.initial.take() {
             self.open(&ctx, &p);
         }
@@ -1952,6 +2004,7 @@ impl eframe::App for MendApp {
             ui.horizontal_wrapped(|ui| self.toolbar(ui));
             ui.add_space(2.0);
         });
+        self.update_bar(ui);
         egui::Panel::bottom("status").show(ui, |ui| self.statusbar(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::from_gray(24)))
@@ -1967,6 +2020,7 @@ impl eframe::App for MendApp {
         self.models_window(&ctx);
         self.blur_window(&ctx);
         self.error_window(&ctx);
+        self.about_window(&ctx);
         self.unsaved_prompt(&ctx);
         if self.dialog_open {
             egui::Modal::new(egui::Id::NULL.with("file_dialog")).show(&ctx, |ui| ui.label("Choose a file in the dialog…"));
@@ -1980,6 +2034,89 @@ impl eframe::App for MendApp {
 }
 
 impl MendApp {
+    /// Driven by the self-test, which shouldn't depend on the network.
+    fn scripted(&self) -> bool {
+        #[cfg(feature = "selftest")]
+        return self.selftest.is_some();
+        #[cfg(not(feature = "selftest"))]
+        false
+    }
+
+    fn check_updates(&mut self, manual: bool) {
+        // Don't forget about an update that is being or has been installed.
+        if self.update_checking || self.update.as_ref().is_some_and(|(_, s)| *s != UpdateState::Available) {
+            return;
+        }
+        self.update_checking = true;
+        let (tx, ctx) = (self.events_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::UpdateChecked { manual, result: update::check().map_err(|e| format!("{e:#}")) });
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_update(&mut self) {
+        let Some((u, state @ UpdateState::Available)) = &mut self.update else { return };
+        *state = UpdateState::Downloading(0.0);
+        let (u, tx, ctx) = (u.clone(), self.events_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut last = Instant::now();
+            let r = u.install(|done, total| {
+                if last.elapsed() > Duration::from_millis(100) {
+                    last = Instant::now();
+                    let _ = tx.send(Event::UpdateProgress(done as f32 / total.max(1) as f32));
+                    ctx.request_repaint();
+                }
+            });
+            let _ = tx.send(Event::UpdateInstalled(r.map_err(|e| format!("{e:#}"))));
+            ctx.request_repaint();
+        });
+    }
+
+    /// A line under the toolbar when there is a newer version.
+    fn update_bar(&mut self, ui: &mut egui::Ui) {
+        let Some((u, state)) = self.update.clone() else { return };
+        egui::Panel::top("update").show(ui, |ui| {
+            ui.horizontal(|ui| match state {
+                UpdateState::Available => {
+                    ui.label(egui::RichText::new(format!("Mend {} is available.", u.version)).strong());
+                    if u.installable() {
+                        if ui.button("Update").on_hover_text("Download it and replace this AppImage").clicked() {
+                            self.install_update();
+                        }
+                        ui.hyperlink_to("What's new", &u.url);
+                    } else {
+                        ui.hyperlink_to("Download", &u.url);
+                    }
+                    if ui.button("Later").clicked() {
+                        self.update = None;
+                    }
+                }
+                UpdateState::Downloading(p) => {
+                    ui.label(format!("Downloading Mend {}…", u.version));
+                    ui.add(egui::ProgressBar::new(p).desired_width(160.0).show_percentage());
+                }
+                UpdateState::Installed => {
+                    ui.label(format!("Mend {} is installed. It starts the next time you open Mend.", u.version));
+                }
+            });
+        });
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.about_open;
+        egui::Window::new("About Mend").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            ui.label(format!("Version {}", update::current_version()));
+            ui.hyperlink("https://github.com/0xZaphod/mend");
+            ui.add_space(8.0);
+            ui.checkbox(&mut self.s.check_updates, "Check for updates when Mend starts").on_hover_text("Asks GitHub for the latest release");
+            if ui.add_enabled(!self.update_checking, egui::Button::new("Check now")).clicked() {
+                self.check_updates(true);
+            }
+        });
+        self.about_open = open;
+    }
+
     fn update_title(&mut self, ctx: &egui::Context) {
         let title = match &self.doc {
             Some(d) => {
@@ -2129,6 +2266,9 @@ impl MendApp {
         ui.separator();
         if ui.button("Models…").on_hover_text("Choose, download or delete models").clicked() {
             self.models_open = !self.models_open;
+        }
+        if ui.button("About").on_hover_text("Version and updates").clicked() {
+            self.about_open = !self.about_open;
         }
         let prev = self.s.device;
         egui::ComboBox::from_id_salt("device").selected_text(format!("Device: {}", self.s.device.label())).show_ui(ui, |ui| {
@@ -2678,6 +2818,55 @@ mod selftest {
             if sc.frame == 90 {
                 eprintln!("selftest: focused {:?}", ctx.input(|i| i.viewport().focused));
                 ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            return;
+        }
+        if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "update") {
+            // Against the real releases; MEND_SELFTEST_VERSION sets the version we claim.
+            let sc = app.selftest.as_mut().unwrap();
+            sc.frame += 1;
+            ctx.request_repaint();
+            let (frame, stage, out) = (sc.frame, sc.stage, sc.out.clone());
+            let state = app.update.as_ref().map(|(_, s)| *s);
+            let done = match stage {
+                0 if frame > 20 => {
+                    app.about_open = true;
+                    app.check_updates(true);
+                    true
+                }
+                1 if !app.update_checking && frame > 30 => {
+                    eprintln!(
+                        "selftest: checked: offers {:?}, installable {}, status '{}', error {:?}",
+                        app.update.as_ref().map(|(u, _)| u.version.clone()),
+                        app.update.as_ref().is_some_and(|(u, _)| u.installable()),
+                        app.status,
+                        app.error
+                    );
+                    shot(ctx, out.join("v1-available.png"));
+                    true
+                }
+                2 if frame > 10 => {
+                    app.about_open = false;
+                    if app.update.as_ref().is_some_and(|(u, _)| u.installable()) {
+                        app.install_update();
+                    }
+                    true
+                }
+                3 if !matches!(state, Some(UpdateState::Downloading(_))) && frame > 20 => {
+                    eprintln!("selftest: installed {}, error {:?}", state == Some(UpdateState::Installed), app.error);
+                    shot(ctx, out.join("v2-installed.png"));
+                    true
+                }
+                4 if frame > 10 => {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    true
+                }
+                _ => false,
+            };
+            if done {
+                let sc = app.selftest.as_mut().unwrap();
+                sc.stage += 1;
+                sc.frame = 0;
             }
             return;
         }

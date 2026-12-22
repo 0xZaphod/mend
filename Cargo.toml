@@ -1,6 +1,6 @@
 [package]
 name = "mend"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Remove unwanted objects from photos with AI inpainting (LaMa, MI-GAN) on any GPU or CPU"
 license = "Apache-2.0"
@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 anyhow = "1.0.105"
 dirs = "7.0.0"
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "persistence", "clipboard"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "persistence", "clipboard", "links"] }
 env_logger = { version = "0.11.13", default-features = false }
 image = "0.25.10"
 log = { version = "0.4.35", default-features = false }
@@ -19,6 +19,7 @@ ort = { version = "=2.0.0-rc.15", features = ["webgpu"] }
 pollster = "1"
 rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.3"
 ureq = "3.6.0"
 zip = { version = "9.10.0", default-features = false, features = ["deflate"] }

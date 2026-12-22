@@ -13,7 +13,9 @@ Models download on first use to `~/.local/share/mend/models` (`MEND_MODELS_DIR` 
 
 ## Install
 
-Release builds (Linux AppImage and `.deb`, Windows installer, macOS `.dmg`) are attached to [Releases](https://github.com/0xZaphod/mend/releases). The Linux build needs glibc 2.38 or newer (Ubuntu 24.04+); macOS builds are for Apple Silicon. The AppImage carries update information, so tools like [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) can update it.
+Release builds (Linux AppImage and `.deb`, Windows installer, macOS `.dmg`) are attached to [Releases](https://github.com/0xZaphod/mend/releases). The Linux build needs glibc 2.38 or newer (Ubuntu 24.04+); macOS builds are for Apple Silicon.
+
+Mend asks GitHub for a newer version at startup (**About** turns this off). The AppImage can then update itself with one click; the other packages link to the download.
 
 ## Use
 

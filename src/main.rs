@@ -6,6 +6,7 @@ mod app;
 mod engine;
 mod imgio;
 mod models;
+mod update;
 
 use anyhow::{Context, Result, bail};
 use engine::{Device, Engine, SamPoint};
@@ -18,6 +19,7 @@ Mend: AI object removal / inpainting
 
 USAGE:
   mend [IMAGE]                                     open the editor
+  mend --version
   mend inpaint IMAGE MASK OUTPUT [--model lama|migan]
   mend segment IMAGE OUT_MASK.png X,Y [-X,Y ...]   select the object at X,Y (-X,Y excludes)
   mend remove-bg IMAGE OUTPUT.png [--mask OUT_MASK.png]
@@ -35,6 +37,10 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,ort=error,mend::activate=info")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("-V" | "--version") => {
+            println!("mend {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Some("-h" | "--help") => {
             println!("{USAGE}");
             Ok(())
