@@ -4,11 +4,12 @@
 mod activate;
 mod app;
 mod engine;
+mod imgio;
 mod models;
 
 use anyhow::{Context, Result, bail};
 use engine::{Device, Engine, SamPoint};
-use image::{GrayImage, Luma, RgbaImage};
+use image::{GrayImage, Luma};
 use models::ModelId;
 use std::path::Path;
 
@@ -52,13 +53,13 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
+/// Flags without a value.
+const SWITCHES: [&str; 2] = ["--depth", "--no-grain"];
+
 /// Positional arguments: everything that isn't a `--flag` or a flag's value.
 fn positional(args: &[String]) -> Vec<&String> {
-    args.iter()
-        .enumerate()
-        .filter(|(i, a)| !a.starts_with("--") && (*i == 0 || !args[i - 1].starts_with("--")))
-        .map(|(_, a)| a)
-        .collect()
+    let takes_value = |a: &String| a.starts_with("--") && !SWITCHES.contains(&a.as_str());
+    args.iter().enumerate().filter(|(i, a)| !a.starts_with("--") && (*i == 0 || !takes_value(&args[i - 1]))).map(|(_, a)| a).collect()
 }
 
 fn engine_for(args: &[String], model: ModelId) -> Result<Engine> {
@@ -73,12 +74,12 @@ fn engine_for(args: &[String], model: ModelId) -> Result<Engine> {
     Ok(engine)
 }
 
-fn open_rgba(path: &str) -> Result<RgbaImage> {
-    Ok(image::open(path).with_context(|| format!("opening {path}"))?.to_rgba8())
+fn open_image(path: &str) -> Result<imgio::Loaded> {
+    imgio::load(Path::new(path)).with_context(|| format!("opening {path}"))
 }
 
 fn save_mask(mask: &GrayImage, path: &str) -> Result<()> {
-    mask.save_with_format(path, image::ImageFormat::Png).with_context(|| format!("writing {path}"))
+    app::save_mask(mask, Path::new(path)).with_context(|| format!("writing {path}"))
 }
 
 fn cli_segment(args: &[String]) -> Result<()> {
@@ -98,7 +99,7 @@ fn cli_segment(args: &[String]) -> Result<()> {
     if points.is_empty() {
         bail!("give at least one X,Y point");
     }
-    let img = open_rgba(input)?;
+    let imgio::Loaded { image: img, .. } = open_image(input)?;
     let mut engine = engine_for(args, ModelId::Sam)?;
     let t = std::time::Instant::now();
     engine.sam_embed(&img, 0)?;
@@ -111,7 +112,7 @@ fn cli_segment(args: &[String]) -> Result<()> {
 
 fn cli_remove_bg(args: &[String]) -> Result<()> {
     let [input, output] = positional(args)[..] else { bail!("{USAGE}") };
-    let img = open_rgba(input)?;
+    let imgio::Loaded { image: img, icc } = open_image(input)?;
     let mut engine = engine_for(args, ModelId::BiRefNet)?;
     let t = std::time::Instant::now();
     let (matte, _) = engine.matte(&img)?;
@@ -120,7 +121,7 @@ fn cli_remove_bg(args: &[String]) -> Result<()> {
         save_mask(&matte, m)?;
     }
     let out = app::apply_matte(&img, &matte);
-    app::save_image(&out, Path::new(output), &app::ExportOptions::default())
+    app::save_image(&out, Path::new(output), &app::ExportOptions::default(), icc.as_deref())
 }
 
 fn cli_blur_bg(args: &[String]) -> Result<()> {
@@ -137,7 +138,7 @@ fn cli_blur_bg(args: &[String]) -> Result<()> {
         }
         None => None,
     };
-    let img = open_rgba(input)?;
+    let imgio::Loaded { image: img, icc } = open_image(input)?;
     let mut engine = engine_for(args, ModelId::BiRefNet)?;
     let t = std::time::Instant::now();
     let (matte, _) = engine.matte(&img)?;
@@ -152,26 +153,26 @@ fn cli_blur_bg(args: &[String]) -> Result<()> {
     let opts = engine::DepthOptions { focus, dof };
     let out = engine::blur_background(&img, &matte, depth.as_ref().map(|d| (d, &opts)), kind, strength, !args.iter().any(|a| a == "--no-grain"));
     eprintln!("blurred in {:.1?}", t.elapsed());
-    app::save_image(&out, Path::new(output), &app::ExportOptions::default())
+    app::save_image(&out, Path::new(output), &app::ExportOptions::default(), icc.as_deref())
 }
 
 fn cli_upscale(args: &[String]) -> Result<()> {
     let [input, output] = positional(args)[..] else { bail!("{USAGE}") };
     let model = flag(args, "--model").map_or(Some(ModelId::EsrganFast), ModelId::from_name).context("unknown --model")?;
     let factor: u32 = flag(args, "--scale").unwrap_or("4").parse().ok().filter(|f| [2, 4].contains(f)).context("--scale must be 2 or 4")?;
-    let img = open_rgba(input)?;
+    let imgio::Loaded { image: img, icc } = open_image(input)?;
     let mut engine = engine_for(args, model)?;
     let t = std::time::Instant::now();
     let (out, _) = engine.upscale(&img, model, factor, |_| {})?;
     eprintln!("upscaled to {}x{} in {:.1?}", out.width(), out.height(), t.elapsed());
-    app::save_image(&out, Path::new(output), &app::ExportOptions::default())
+    app::save_image(&out, Path::new(output), &app::ExportOptions::default(), icc.as_deref())
 }
 
 fn cli_inpaint(args: &[String]) -> Result<()> {
     let [input, mask, output] = positional(args)[..] else { bail!("{USAGE}") };
     let model = flag(args, "--model").map_or(Some(ModelId::Lama), ModelId::from_name).context("unknown --model")?;
-    let img = open_rgba(input)?;
-    let m = image::open(mask).with_context(|| format!("opening {mask}"))?;
+    let imgio::Loaded { image: img, icc } = open_image(input)?;
+    let (m, _) = imgio::decode(Path::new(mask)).with_context(|| format!("opening {mask}"))?;
     let m = if m.color().has_alpha() {
         // Painted-on-transparent masks: use alpha.
         let a = m.to_rgba8();
@@ -186,7 +187,7 @@ fn cli_inpaint(args: &[String]) -> Result<()> {
     let t = std::time::Instant::now();
     let (out, _) = engine.inpaint(&img, &m, model)?;
     eprintln!("inpainted in {:.1?}", t.elapsed());
-    app::save_image(&out, Path::new(output), &app::ExportOptions::default())
+    app::save_image(&out, Path::new(output), &app::ExportOptions::default(), icc.as_deref())
 }
 
 fn cli_download(args: &[String]) -> Result<()> {

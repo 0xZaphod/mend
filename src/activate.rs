@@ -49,6 +49,14 @@ pub struct Announcement {
     conn: x11rb::rust_connection::RustConnection,
     root: u32,
     tokens: LaunchTokens,
+    launched: std::time::Instant,
+}
+
+impl Announcement {
+    /// Whether the launch is recent enough that taking focus is still what the user expects.
+    pub fn is_recent(&self) -> bool {
+        self.launched.elapsed() < std::time::Duration::from_secs(5)
+    }
 }
 
 /// Sends the startup notification "remove" message for the launcher's tokens *before*
@@ -75,7 +83,7 @@ pub fn announce(tokens: LaunchTokens) -> Result<Announcement> {
     }
     conn.flush()?;
     log::info!("announced startup completion for launch tokens");
-    Ok(Announcement { conn, root, tokens })
+    Ok(Announcement { conn, root, tokens, launched: std::time::Instant::now() })
 }
 
 fn x11_window(window: &impl HasWindowHandle) -> Result<Option<u32>> {

@@ -1,6 +1,7 @@
 //! The editor window: open an image, paint over what should go, and the model fills it in.
 
 use crate::engine::{Backend, BlurKind, DepthMap, DepthOptions, Device, Engine, SamPoint};
+use crate::imgio;
 use crate::models::{self, Kind, ModelId};
 use anyhow::Result;
 use eframe::egui::{
@@ -59,9 +60,9 @@ pub fn run(initial: Option<PathBuf>) -> Result<()> {
             {
                 app.launch_token = launch_token;
             }
-            if let Some(p) = initial {
-                app.open(&cc.egui_ctx, &p);
-            }
+            // Opened in the first frame: only then does egui know the GPU's texture limit
+            // (before that it assumes 2048 px, and the photo would be shown blurry).
+            app.initial = initial;
             Ok(Box::new(app))
         }),
     )
@@ -360,6 +361,23 @@ struct BlurInputs {
     source_generation: u64,
     matte: GrayImage,
     depth: Option<DepthMap>,
+    /// Strength of the result, so the slider can match the image after undo/redo.
+    strength: f32,
+}
+
+/// A file dialog and what to do with the file picked in it.
+enum FileDialog {
+    Open,
+    Export,
+    /// Save this mask.
+    Mask(GrayImage),
+}
+
+/// Something that would discard unsaved edits.
+#[derive(Clone)]
+enum Leave {
+    Close,
+    Open(PathBuf),
 }
 
 /// What a background-removal matte is for once it arrives.
@@ -382,6 +400,8 @@ enum Event {
     Upscaled { generation: u64, result: JobResult<(RgbaImage, Backend, Duration)> },
     /// The worker panicked; all job state must be reset.
     WorkerFailed(String),
+    /// The user closed a file dialog (`None` = cancelled).
+    FilePicked(FileDialog, Option<PathBuf>),
     /// Result, the source it was made from and its matte (to re-blur at another strength).
     Blurred { generation: u64, replace: bool, result: JobResult<BlurResult> },
     /// Progress of a long job, 0..1.
@@ -461,7 +481,7 @@ fn spawn_worker(ctx: egui::Context, tx: Sender<Event>) -> (Sender<Job>, std::thr
                             };
                             let with_depth = depth.as_ref().zip(depth_opts.as_ref());
                             let out = crate::engine::blur_background(&image, &matte, with_depth, kind, strength, grain);
-                            Ok(BlurResult { image: out, inputs: BlurInputs { source: image, source_generation, matte, depth }, backend, took: t.elapsed() })
+                            Ok(BlurResult { image: out, inputs: BlurInputs { source: image, source_generation, matte, depth, strength }, backend, took: t.elapsed() })
                         }),
                     },
                 });
@@ -522,7 +542,11 @@ struct Doc {
     /// Earlier/later images with their versions, so caches keyed by version stay valid.
     undo: Vec<(RgbaImage, u64)>,
     redo: Vec<(RgbaImage, u64)>,
-    dirty: bool,
+    /// Versions whose content is on disk: the opened file and the last export.
+    opened_generation: u64,
+    saved_generation: u64,
+    /// The source's colour profile, written back on export.
+    icc: Option<Vec<u8>>,
 }
 
 /// Image versions are unique across all opened images, so caches keyed by version
@@ -537,8 +561,9 @@ fn tex_scale_for(w: u32, h: u32, max_side: u32) -> f32 {
 }
 
 impl Doc {
-    fn new(ctx: &egui::Context, path: PathBuf, image: RgbaImage) -> Self {
+    fn new(ctx: &egui::Context, path: PathBuf, image: RgbaImage, icc: Option<Vec<u8>>) -> Self {
         let (w, h) = image.dimensions();
+        let generation = next_generation();
         let max_tex = (ctx.input(|i| i.max_texture_side) as u32).clamp(256, MAX_TEX);
         let tex_scale = tex_scale_for(w, h, max_tex);
         let tex = ctx.load_texture("image", to_color_image(&image, tex_scale), TextureOptions::LINEAR);
@@ -548,7 +573,7 @@ impl Doc {
             path,
             save_path: None,
             original: image.clone(),
-            generation: next_generation(),
+            generation,
             mask: GrayImage::new(w, h),
             mask_empty: true,
             selection: None,
@@ -563,12 +588,19 @@ impl Doc {
             mask_tex,
             undo: Vec::new(),
             redo: Vec::new(),
-            dirty: false,
+            opened_generation: generation,
+            saved_generation: generation,
+            icc,
         }
     }
 
     fn size(&self) -> Vec2 {
         vec2(self.image.width() as f32, self.image.height() as f32)
+    }
+
+    /// Whether the current image has edits that aren't in any file.
+    fn unsaved(&self) -> bool {
+        self.generation != self.saved_generation && self.generation != self.opened_generation
     }
 
     fn has_mask(&self) -> bool {
@@ -612,21 +644,18 @@ impl Doc {
         }
         self.redo.clear();
         self.set_image(img);
-        self.dirty = true;
     }
 
     /// Replaces the image without a new undo step (re-rendering the last edit).
     fn replace(&mut self, img: RgbaImage) {
         self.redo.clear();
         self.set_image(img);
-        self.dirty = true;
     }
 
     fn undo(&mut self) -> bool {
         let Some((prev, g)) = self.undo.pop() else { return false };
         self.redo.push((std::mem::take(&mut self.image), self.generation));
         self.set_image_as(prev, g);
-        self.dirty = true;
         true
     }
 
@@ -634,7 +663,6 @@ impl Doc {
         let Some((next, g)) = self.redo.pop() else { return false };
         self.undo.push((std::mem::take(&mut self.image), self.generation));
         self.set_image_as(next, g);
-        self.dirty = true;
         true
     }
 
@@ -778,10 +806,15 @@ fn to_color_image(img: &RgbaImage, scale: f32) -> ColorImage {
 }
 
 /// Writes `img` to `path`. The format comes from the extension (PNG if unknown);
-/// quality, size and transparency from `opts`.
-pub fn save_image(img: &RgbaImage, path: &Path, opts: &ExportOptions) -> Result<()> {
-    use image::{DynamicImage, ImageEncoder, codecs};
+/// quality, size and transparency from `opts`. `icc` is the source's colour profile.
+pub fn save_image(img: &RgbaImage, path: &Path, opts: &ExportOptions, icc: Option<&[u8]>) -> Result<()> {
     let format = ExportFormat::from_path(path).unwrap_or(ExportFormat::Png);
+    // Encoded completely before the target is touched, so a failure can't damage it.
+    imgio::write_atomic(path, &encode_image(img, format, opts, icc)?)
+}
+
+fn encode_image(img: &RgbaImage, format: ExportFormat, opts: &ExportOptions, icc: Option<&[u8]>) -> Result<Vec<u8>> {
+    use image::{DynamicImage, ExtendedColorType, ImageEncoder, codecs};
     let scale = opts.scale.clamp(0.01, 1.0);
     let scaled;
     let img = if scale < 1.0 {
@@ -792,24 +825,45 @@ pub fn save_image(img: &RgbaImage, path: &Path, opts: &ExportOptions) -> Result<
     } else {
         img
     };
-    let has_alpha = img.pixels().any(|p| p.0[3] < 255);
-    let keep_alpha = has_alpha && opts.keep_alpha && format != ExportFormat::Jpeg;
-    let out = std::io::BufWriter::new(std::fs::File::create(path)?);
     let (w, h) = img.dimensions();
-    if keep_alpha {
-        match format {
-            ExportFormat::Webp => codecs::webp::WebPEncoder::new_lossless(out).write_image(img, w, h, image::ExtendedColorType::Rgba8)?,
-            _ => codecs::png::PngEncoder::new(out).write_image(img, w, h, image::ExtendedColorType::Rgba8)?,
+    let max_side = match format {
+        ExportFormat::Webp => 16383,
+        ExportFormat::Jpeg => 65535,
+        ExportFormat::Png => u32::MAX,
+    };
+    if w.max(h) > max_side {
+        anyhow::bail!("{} images can be at most {max_side} px on a side (this one is {w}×{h}); use PNG or a smaller size", format.label());
+    }
+    let has_alpha = img.pixels().any(|p| p.0[3] < 255);
+    let rgb;
+    let (data, color): (&[u8], _) = if has_alpha && opts.keep_alpha && format != ExportFormat::Jpeg {
+        (img.as_raw(), ExtendedColorType::Rgba8)
+    } else {
+        rgb = if has_alpha { flatten(img, opts.background) } else { DynamicImage::ImageRgba8(img.clone()).to_rgb8() };
+        (rgb.as_raw(), ExtendedColorType::Rgb8)
+    };
+    fn write(mut enc: impl ImageEncoder, icc: Option<&[u8]>, data: &[u8], w: u32, h: u32, color: ExtendedColorType) -> Result<()> {
+        if let Some(icc) = icc
+            && let Err(e) = enc.set_icc_profile(icc.to_vec())
+        {
+            log::warn!("colour profile not saved: {e}");
         }
-        return Ok(());
+        Ok(enc.write_image(data, w, h, color)?)
     }
-    let rgb = if has_alpha { flatten(img, opts.background) } else { DynamicImage::ImageRgba8(img.clone()).to_rgb8() };
+    let mut out = Vec::new();
     match format {
-        ExportFormat::Jpeg => codecs::jpeg::JpegEncoder::new_with_quality(out, opts.jpeg_quality.clamp(1, 100)).encode_image(&rgb)?,
-        ExportFormat::Webp => codecs::webp::WebPEncoder::new_lossless(out).write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)?,
-        ExportFormat::Png => codecs::png::PngEncoder::new(out).write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)?,
+        ExportFormat::Jpeg => write(codecs::jpeg::JpegEncoder::new_with_quality(&mut out, opts.jpeg_quality.clamp(1, 100)), icc, data, w, h, color)?,
+        ExportFormat::Webp => write(codecs::webp::WebPEncoder::new_lossless(&mut out), icc, data, w, h, color)?,
+        ExportFormat::Png => write(codecs::png::PngEncoder::new(&mut out), icc, data, w, h, color)?,
     }
-    Ok(())
+    Ok(out)
+}
+
+/// Writes a mask as an 8-bit greyscale PNG.
+pub fn save_mask(mask: &GrayImage, path: &Path) -> Result<()> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    mask.write_to(&mut out, image::ImageFormat::Png)?;
+    imgio::write_atomic(path, out.get_ref())
 }
 
 /// Multiplies the image's alpha by a matte (255 = keep).
@@ -888,6 +942,16 @@ struct MendApp {
     #[cfg(target_os = "linux")]
     launch_token: Option<crate::activate::Announcement>,
     frames: u64,
+    /// Image given on the command line, opened in the first frame.
+    initial: Option<PathBuf>,
+    /// File dialog to show at the end of this frame, and whether one is showing.
+    dialog_request: Option<FileDialog>,
+    dialog_open: bool,
+    /// Waiting for the user's decision about unsaved edits…
+    leave: Option<Leave>,
+    /// …or for the export they chose to do first.
+    leave_after_save: Option<Leave>,
+    allow_close: bool,
     title: String,
     canvas_rect: Rect,
     #[cfg(feature = "selftest")]
@@ -935,6 +999,12 @@ impl MendApp {
             #[cfg(target_os = "linux")]
             launch_token: None,
             frames: 0,
+            initial: None,
+            dialog_request: None,
+            dialog_open: false,
+            leave: None,
+            leave_after_save: None,
+            allow_close: false,
             title: String::new(),
             canvas_rect: Rect::NOTHING,
             #[cfg(feature = "selftest")]
@@ -965,35 +1035,175 @@ impl MendApp {
         }
     }
 
-    fn open_dialog(&mut self, ctx: &egui::Context) {
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("Open image")
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"]);
-        if let Some(d) = &self.s.last_dir {
+    fn open_dialog(&mut self) {
+        self.dialog_request = Some(FileDialog::Open);
+    }
+
+    /// Shows a file dialog without blocking the window; `Event::FilePicked` follows.
+    fn show_dialog(&mut self, frame: &eframe::Frame, kind: FileDialog) {
+        let mut dlg = rfd::AsyncFileDialog::new().set_parent(frame);
+        let doc_dir = self.doc.as_ref().and_then(|d| d.path.parent());
+        let export_dir = self.doc.as_ref().and_then(|d| d.save_path.as_ref()).and_then(|p| p.parent()).or(doc_dir);
+        let stem = self.doc.as_ref().and_then(|d| d.path.file_stem()).and_then(|s| s.to_str()).unwrap_or("image");
+        let dir = match &kind {
+            FileDialog::Open => {
+                dlg = dlg.set_title("Open image").add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"]);
+                self.s.last_dir.as_deref()
+            }
+            FileDialog::Export => {
+                let f = self.s.export.format;
+                dlg = dlg
+                    .set_title("Export image")
+                    .set_file_name(free_file_name(export_dir, stem, "mend", f.ext()))
+                    .add_filter(f.label(), f.extensions());
+                export_dir
+            }
+            FileDialog::Mask(_) => {
+                dlg = dlg.set_title("Export mask").set_file_name(free_file_name(doc_dir, stem, "mask", "png")).add_filter("PNG", &["png"]);
+                doc_dir
+            }
+        };
+        if let Some(d) = dir {
             dlg = dlg.set_directory(d);
         }
-        if let Some(p) = dlg.pick_file() {
-            self.open(ctx, &p);
+        // macOS needs the dialog created on this thread; waiting can happen on another.
+        let answer: std::pin::Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>> =
+            if matches!(kind, FileDialog::Open) { Box::pin(dlg.pick_file()) } else { Box::pin(dlg.save_file()) };
+        self.dialog_open = true;
+        let (tx, ctx) = (self.events_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let picked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pollster::block_on(answer)));
+            let _ = tx.send(Event::FilePicked(kind, picked.ok().flatten().map(|f| f.path().to_path_buf())));
+            ctx.request_repaint();
+        });
+    }
+
+    fn file_picked(&mut self, ctx: &egui::Context, kind: FileDialog, path: Option<PathBuf>) {
+        self.dialog_open = false;
+        let Some(p) = path else {
+            // Cancelling the save also cancels what it was for (closing, opening).
+            self.leave_after_save = None;
+            match kind {
+                FileDialog::Open => {}
+                FileDialog::Export => self.status = "Export cancelled: no file was chosen".into(),
+                FileDialog::Mask(_) => self.status = "Mask export cancelled: no file was chosen".into(),
+            }
+            return;
+        };
+        match kind {
+            FileDialog::Open => self.open(ctx, &p),
+            FileDialog::Export => {
+                // A typed extension we can write wins over the selected format.
+                let p = imgio::save_target(p, self.s.export.format.ext(), |p| ExportFormat::from_path(p).is_some());
+                self.export_open = false;
+                self.write_export(ctx, p);
+            }
+            FileDialog::Mask(mask) => {
+                let p = imgio::save_target(p, "png", |p| ExportFormat::from_path(p) == Some(ExportFormat::Png));
+                match save_mask(&mask, &p) {
+                    Ok(()) => {
+                        self.status = format!("Mask written to {}", p.display());
+                        self.mask_export_open = false;
+                    }
+                    Err(e) => self.error = Some(format!("Couldn't write mask: {e:#}")),
+                }
+            }
         }
     }
 
+    /// Whether leaving the current image would lose edits.
+    fn has_unsaved(&self) -> bool {
+        // Scripted runs close with edits on purpose, except the one testing this.
+        #[cfg(feature = "selftest")]
+        if self.selftest.is_some() && std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m != "unsaved") {
+            return false;
+        }
+        self.doc.as_ref().is_some_and(Doc::unsaved)
+    }
+
+    /// Opens an image, asking first if the current one has unsaved edits.
     fn open(&mut self, ctx: &egui::Context, path: &Path) {
         // A running job's result would otherwise land on the newly opened image.
         if self.image_job || self.select_in_flight > 0 {
             self.error = Some("Wait for the current task to finish, then open the image again.".into());
-            return;
+        } else if self.has_unsaved() {
+            self.leave = Some(Leave::Open(path.to_path_buf()));
+        } else {
+            self.open_now(ctx, path);
         }
-        match image::open(path) {
+    }
+
+    fn open_now(&mut self, ctx: &egui::Context, path: &Path) {
+        match imgio::load(path) {
             Ok(img) => {
-                self.doc = Some(Doc::new(ctx, path.to_path_buf(), img.to_rgba8()));
+                self.doc = Some(Doc::new(ctx, path.to_path_buf(), img.image, img.icc));
                 self.blur_focus = None;
                 self.picking_focus = false;
                 self.view.fit = true;
                 self.s.last_dir = path.parent().map(Path::to_path_buf);
                 self.status = format!("Opened {}", path.display());
                 self.error = None;
+                self.sync_blur_strength();
             }
-            Err(e) => self.error = Some(format!("Couldn't open {}: {e}", path.display())),
+            Err(e) => self.error = Some(format!("Couldn't open {}: {e:#}", path.display())),
+        }
+    }
+
+    fn leave_now(&mut self, ctx: &egui::Context, leave: Leave) {
+        match leave {
+            Leave::Close => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Leave::Open(p) => self.open_now(ctx, &p),
+        }
+    }
+
+    /// Holds back closing the window while there are unsaved edits.
+    fn guard_close(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.has_unsaved() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.dialog_open {
+                self.leave = Some(Leave::Close);
+            }
+        }
+    }
+
+    fn unsaved_prompt(&mut self, ctx: &egui::Context) {
+        let Some(leave) = self.leave.clone() else { return };
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::NULL.with("unsaved")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading("Unsaved edits");
+            ui.label(match &leave {
+                Leave::Close => "Save your edits before closing?".to_string(),
+                Leave::Open(p) => {
+                    format!("Save your edits before opening {}?", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                for (label, c) in [("Save…", 0), ("Discard edits", 1), ("Cancel", 2)] {
+                    if ui.button(label).clicked() {
+                        choice = Some(c);
+                    }
+                }
+            });
+        });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(2);
+        }
+        match choice {
+            Some(0) => {
+                self.leave_after_save = self.leave.take();
+                self.dialog_request = Some(FileDialog::Export);
+            }
+            Some(1) => {
+                self.leave = None;
+                self.leave_now(ctx, leave);
+            }
+            Some(_) => self.leave = None,
+            None => {}
         }
     }
 
@@ -1007,48 +1217,23 @@ impl MendApp {
     }
 
     fn export_pick_file(&mut self) {
-        let Some(doc) = &self.doc else { return };
-        let f = self.s.export.format;
-        let stem = doc.path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("Export image")
-            .set_file_name(free_file_name(
-                doc.save_path.as_ref().and_then(|p| p.parent()).or(doc.path.parent()),
-                stem,
-                "mend",
-                f.ext(),
-            ))
-            .add_filter(f.label(), f.extensions());
-        if let Some(d) = doc.save_path.as_ref().and_then(|p| p.parent()).or(doc.path.parent()) {
-            dlg = dlg.set_directory(d);
-        }
-        let chosen = dlg.save_file();
-        log::info!("export dialog returned {chosen:?}");
-        if chosen.is_none() {
-            self.status = "Export cancelled: no file was chosen".into();
-        }
-        if let Some(mut p) = chosen {
-            // Some portals drop the extension; the chosen format decides it.
-            if ExportFormat::from_path(&p) != Some(f) {
-                p.set_extension(f.ext());
-            }
-            self.export_open = false;
-            self.write_export(p);
+        if self.doc.is_some() {
+            self.dialog_request = Some(FileDialog::Export);
         }
     }
 
-    fn write_export(&mut self, p: PathBuf) {
+    fn write_export(&mut self, ctx: &egui::Context, p: PathBuf) {
         let Some(doc) = &mut self.doc else { return };
-        let mut opts = self.s.export.clone();
-        if let Some(f) = ExportFormat::from_path(&p) {
-            opts.format = f;
-        }
-        match save_image(&doc.image, &p, &opts) {
+        let leave = self.leave_after_save.take();
+        match save_image(&doc.image, &p, &self.s.export, doc.icc.as_deref()) {
             Ok(()) => {
                 log::info!("exported {}", p.display());
                 self.status = format!("Exported {}", p.display());
                 doc.save_path = Some(p);
-                doc.dirty = false;
+                doc.saved_generation = doc.generation;
+                if let Some(l) = leave {
+                    self.leave_now(ctx, l);
+                }
             }
             Err(e) => self.error = Some(format!("Couldn't export: {e:#}")),
         }
@@ -1281,6 +1466,13 @@ impl MendApp {
         let _ = self.jobs.send(job);
     }
 
+    /// Runs the selection for clicks made while another task kept the app busy.
+    fn resume_select(&mut self, ctx: &egui::Context) {
+        if self.tool == Tool::Select && self.doc.as_ref().is_some_and(|d| !d.points.is_empty()) {
+            self.request(ctx, Action::Select);
+        }
+    }
+
     fn start_download(&mut self, ctx: &egui::Context, id: ModelId) {
         if self.downloading.is_some() {
             return;
@@ -1322,6 +1514,7 @@ impl MendApp {
             doc.clear_mask();
         } else if doc.undo() {
             self.view.fit = true;
+            self.sync_blur_strength();
         }
     }
 
@@ -1333,6 +1526,7 @@ impl MendApp {
             && doc.redo()
         {
             self.view.fit = true;
+            self.sync_blur_strength();
         }
     }
 
@@ -1356,6 +1550,7 @@ impl MendApp {
                         Ok(b) => self.backend = Some((m, b)),
                         Err(e) => self.error = Some(e),
                     }
+                    self.resume_select(ctx);
                 }
                 Event::Inpainted { generation, result } => {
                     self.end_busy();
@@ -1434,6 +1629,7 @@ impl MendApp {
                                 MattePurpose::ExportMask => {
                                     doc.matte = Some((generation, matte));
                                     self.write_mask_dialog();
+                                    self.resume_select(ctx);
                                 }
                             }
                         }
@@ -1479,6 +1675,7 @@ impl MendApp {
                         Err(e) => self.error = Some(e),
                     }
                 }
+                Event::FilePicked(kind, path) => self.file_picked(ctx, kind, path),
                 Event::WorkerFailed(msg) => {
                     self.busy = None;
                     self.busy_jobs = 0;
@@ -1545,30 +1742,7 @@ impl MendApp {
             270 => image::imageops::rotate270(&mask),
             _ => mask,
         };
-        let stem = doc.path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("Export mask")
-            .set_file_name(free_file_name(doc.path.parent(), stem, "mask", "png"))
-            .add_filter("PNG", &["png"]);
-        if let Some(d) = doc.path.parent() {
-            dlg = dlg.set_directory(d);
-        }
-        let chosen = dlg.save_file();
-        log::info!("mask dialog returned {chosen:?}");
-        let Some(mut p) = chosen else {
-            self.status = "Mask export cancelled: no file was chosen".into();
-            return;
-        };
-        if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("png")) {
-            p.set_extension("png");
-        }
-        match mask.save_with_format(&p, image::ImageFormat::Png) {
-            Ok(()) => {
-                self.status = format!("Mask written to {}", p.display());
-                self.mask_export_open = false;
-            }
-            Err(e) => self.error = Some(format!("Couldn't write mask: {e}")),
-        }
+        self.dialog_request = Some(FileDialog::Mask(mask));
     }
 
     fn mask_export_window(&mut self, ctx: &egui::Context) {
@@ -1670,7 +1844,7 @@ impl MendApp {
             self.undo();
         }
         if open {
-            self.open_dialog(ctx);
+            self.open_dialog();
         }
         if run {
             self.run_inpaint();
@@ -1747,19 +1921,30 @@ impl eframe::App for MendApp {
                 log::warn!("couldn't set the startup id: {e:#}");
             }
             if self.frames >= 3 {
-                if let Err(e) = crate::activate::activate(&*frame, ann) {
+                // Too late (slow start) means the user may be doing something else by now.
+                if ann.is_recent()
+                    && let Err(e) = crate::activate::activate(&*frame, ann)
+                {
                     log::warn!("couldn't request focus: {e:#}");
                 }
                 self.launch_token = None;
+            } else {
+                ctx.request_repaint();
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = frame;
-        self.handle_events(&ctx);
-        if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
+        if let Some(p) = self.initial.take() {
             self.open(&ctx, &p);
         }
-        self.shortcuts(&ctx);
+        self.handle_events(&ctx);
+        self.guard_close(&ctx);
+        // A file dialog or the unsaved-edits question has to be answered first.
+        let blocked = self.dialog_open || self.leave.is_some();
+        if !blocked && let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
+            self.open(&ctx, &p);
+        }
+        if !blocked {
+            self.shortcuts(&ctx);
+        }
         self.update_title(&ctx);
 
         egui::Panel::top("toolbar").show(ui, |ui| {
@@ -1782,6 +1967,12 @@ impl eframe::App for MendApp {
         self.models_window(&ctx);
         self.blur_window(&ctx);
         self.error_window(&ctx);
+        self.unsaved_prompt(&ctx);
+        if self.dialog_open {
+            egui::Modal::new(egui::Id::NULL.with("file_dialog")).show(&ctx, |ui| ui.label("Choose a file in the dialog…"));
+        } else if let Some(d) = self.dialog_request.take() {
+            self.show_dialog(frame, d);
+        }
         if self.busy.is_some() || self.downloading.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -1793,7 +1984,7 @@ impl MendApp {
         let title = match &self.doc {
             Some(d) => {
                 let name = d.path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
-                format!("{}{name} — Mend", if d.dirty { "• " } else { "" })
+                format!("{}{name} — Mend", if d.unsaved() { "• " } else { "" })
             }
             None => "Mend".into(),
         };
@@ -1828,7 +2019,7 @@ impl MendApp {
         let ctx = ui.ctx().clone();
         let has_doc = self.doc.is_some();
         if ui.button("Open").on_hover_text("Open image (Ctrl+O)").clicked() {
-            self.open_dialog(&ctx);
+            self.open_dialog();
         }
         if ui.add_enabled(has_doc, egui::Button::new("Save…")).on_hover_text("Save as a new file with the current export settings (Ctrl+S)").clicked() {
             self.save();
@@ -1955,12 +2146,17 @@ impl MendApp {
     fn open_blur(&mut self) {
         self.blur_open = true;
         self.blur_dirty = false;
-        // Start from "no blur" (moving the slider applies it), unless the current image is a
-        // blur result: then the slider keeps the strength it was made with.
-        let applied = self.doc.as_ref().is_some_and(|d| d.blur_source.as_ref().is_some_and(|(g, _)| *g == d.generation));
-        if !applied {
-            self.s.blur_strength = 0.0;
-        }
+        self.sync_blur_strength();
+    }
+
+    /// Makes the strength slider match the image: the strength of its blur, or 0 if the
+    /// current image isn't a blur result (moving the slider then applies one).
+    fn sync_blur_strength(&mut self) {
+        self.s.blur_strength = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.blur_source.as_ref().filter(|(g, _)| *g == d.generation))
+            .map_or(0.0, |(_, inputs)| inputs.strength);
     }
 
     fn blur_window(&mut self, ctx: &egui::Context) {
@@ -2223,7 +2419,7 @@ impl MendApp {
             ui.label("Paint over anything you want gone. AI fills in the background.");
             ui.add_space(16.0);
             if ui.add(egui::Button::new(egui::RichText::new("Open image…").size(18.0)).min_size(vec2(200.0, 40.0))).clicked() {
-                self.open_dialog(&ctx);
+                self.open_dialog();
             }
             ui.add_space(6.0);
             ui.weak(if hovering { "Drop to open" } else { "…or drop an image onto the window" });
@@ -2485,6 +2681,25 @@ mod selftest {
             }
             return;
         }
+        if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "dialog") {
+            // The window must keep running while a file dialog is open (it closes with us).
+            let sc = app.selftest.as_mut().unwrap();
+            sc.frame += 1;
+            ctx.request_repaint();
+            match sc.frame {
+                30 => app.dialog_request = Some(FileDialog::Export),
+                40 => shot(ctx, sc.out.join("dialog.png")),
+                150 => {
+                    eprintln!("selftest: dialog still open {}, window kept painting, status '{}'", app.dialog_open, app.status);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "unsaved") {
+            return step_unsaved(app, ctx);
+        }
         if std::env::var("MEND_SELFTEST_MODE").is_ok_and(|m| m == "blurflow") {
             let sc = app.selftest.as_mut().unwrap();
             sc.frame += 1;
@@ -2525,7 +2740,9 @@ mod selftest {
                 4 if ready => {
                     say(app, "strength 30 again");
                     app.undo();
+                    let undone = app.s.blur_strength;
                     app.redo();
+                    eprintln!("selftest: slider after undo {undone}, after redo {}", app.s.blur_strength);
                     app.s.blur_strength = 35.0;
                     app.blur_dirty = true;
                 }
@@ -2727,6 +2944,67 @@ mod selftest {
 
     fn space(raw: &mut egui::RawInput, pressed: bool) {
         raw.events.push(Event::Key { key: Key::Space, physical_key: Some(Key::Space), pressed, repeat: false, modifiers: Modifiers::NONE });
+    }
+
+    /// Closing or opening another image with unsaved edits must ask first.
+    fn step_unsaved(app: &mut MendApp, ctx: &egui::Context) {
+        let sc = app.selftest.as_mut().unwrap();
+        sc.frame += 1;
+        ctx.request_repaint();
+        if sc.frame < 40 || app.busy.is_some() || app.doc.is_none() {
+            return;
+        }
+        sc.frame = 0;
+        sc.stage += 1;
+        let (stage, out) = (sc.stage, sc.out.clone());
+        let edit = |app: &mut MendApp| {
+            let d = app.doc.as_mut().unwrap();
+            let mut img = d.image.clone();
+            image::imageops::invert(&mut img);
+            d.commit(img);
+        };
+        let say = |app: &MendApp, label: &str| {
+            let d = app.doc.as_ref().unwrap();
+            let asks = match &app.leave {
+                None => "no".to_string(),
+                Some(Leave::Close) => "close".into(),
+                Some(Leave::Open(_)) => "open".into(),
+            };
+            eprintln!("selftest: {label}: asks {asks}, unsaved {}, undo {}, status '{}'", d.unsaved(), d.undo.len(), app.status);
+        };
+        let other = out.join("other.png");
+        match stage {
+            1 => {
+                eprintln!("selftest: texture {:?} for image {:?}", app.doc.as_ref().unwrap().tex.resolution(), app.doc.as_ref().unwrap().image.dimensions());
+                edit(app);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            2 => {
+                say(app, "close with edits");
+                shot(ctx, out.join("u1-prompt.png"));
+            }
+            3 => {
+                app.leave = None;
+                app.undo();
+                say(app, "undone");
+                app.redo();
+                app.open(ctx, &other);
+            }
+            4 => {
+                say(app, "open with edits");
+                let l = app.leave.take().unwrap();
+                app.leave_now(ctx, l);
+                say(app, "discarded");
+                edit(app);
+                app.leave_after_save = Some(Leave::Close);
+                app.write_export(ctx, out.join("saved.png"));
+                say(app, "saved, closing");
+            }
+            _ => {
+                eprintln!("selftest: FAILED to close after saving");
+                std::process::exit(1);
+            }
+        }
     }
 
     /// Depth-aware lens blur focused on the subject, then on a clicked point.
@@ -2960,6 +3238,47 @@ mod export_tests {
     use super::*;
 
     #[test]
+    fn failed_export_keeps_the_existing_file() {
+        let p = tmp("precious.webp");
+        std::fs::write(&p, b"precious").unwrap();
+        let wide = RgbaImage::new(16_400, 2);
+        assert!(save_image(&wide, &p, &ExportOptions::default(), None).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"precious");
+    }
+
+    #[test]
+    fn profile_orientation_and_wrong_extension() {
+        let mut icc = vec![0u8; 200];
+        icc[16..20].copy_from_slice(b"RGB ");
+        for f in ExportFormat::ALL {
+            let p = tmp(&format!("icc.{}", f.ext()));
+            save_image(&sample(), &p, &ExportOptions::default(), Some(&icc)).unwrap();
+            assert_eq!(imgio::load(&p).unwrap().icc.as_deref(), Some(icc.as_slice()), "{f:?}");
+        }
+        // A PNG called .jpg opens all the same.
+        std::fs::copy(tmp("icc.png"), tmp("really-png.jpg")).unwrap();
+        assert_eq!(imgio::load(&tmp("really-png.jpg")).unwrap().image, sample());
+
+        // JPEG with an EXIF block saying "rotate 90° clockwise" (orientation 6).
+        let img = RgbaImage::from_fn(60, 40, |x, _| image::Rgba(if x < 30 { [250, 0, 0, 255] } else { [0, 0, 250, 255] }));
+        let p = tmp("sideways.jpg");
+        save_image(&img, &p, &ExportOptions::default(), None).unwrap();
+        let jpg = std::fs::read(&p).unwrap();
+        let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01".to_vec();
+        exif.extend([0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]);
+        let mut tagged = jpg[..2].to_vec();
+        tagged.extend([0xFF, 0xE1]);
+        tagged.extend((exif.len() as u16 + 2).to_be_bytes());
+        tagged.extend(exif);
+        tagged.extend(&jpg[2..]);
+        std::fs::write(&p, tagged).unwrap();
+        let up = imgio::load(&p).unwrap().image;
+        assert_eq!(up.dimensions(), (40, 60));
+        // What was on the left is now at the top.
+        assert!(up.get_pixel(20, 5).0[0] > 200 && up.get_pixel(20, 55).0[2] > 200);
+    }
+
+    #[test]
     fn free_file_name_skips_existing() {
         let d = std::env::temp_dir().join(format!("mend-name-test-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -2987,7 +3306,7 @@ mod export_tests {
         for f in ExportFormat::ALL {
             let p = tmp(&format!("out.{}", f.ext()));
             let opts = ExportOptions { format: f, scale: 0.5, ..Default::default() };
-            save_image(&sample(), &p, &opts).unwrap();
+            save_image(&sample(), &p, &opts, None).unwrap();
             let back = image::open(&p).unwrap();
             assert_eq!((back.width(), back.height()), (100, 50), "{f:?}");
             // PNG/WebP keep alpha by default; JPEG can't.
@@ -2999,9 +3318,9 @@ mod export_tests {
     fn jpeg_quality_changes_size_and_alpha_is_flattened() {
         let (lo, hi) = (tmp("lo.jpg"), tmp("hi.jpg"));
         let mut opts = ExportOptions { jpeg_quality: 20, background: [0, 255, 0], ..Default::default() };
-        save_image(&sample(), &lo, &opts).unwrap();
+        save_image(&sample(), &lo, &opts, None).unwrap();
         opts.jpeg_quality = 98;
-        save_image(&sample(), &hi, &opts).unwrap();
+        save_image(&sample(), &hi, &opts, None).unwrap();
         assert!(std::fs::metadata(&lo).unwrap().len() < std::fs::metadata(&hi).unwrap().len());
         // Fully transparent strip becomes the (green) background.
         let p = image::open(&hi).unwrap().to_rgb8().get_pixel(5, 50).0;
@@ -3011,7 +3330,7 @@ mod export_tests {
     #[test]
     fn png_without_alpha_option_is_rgb() {
         let p = tmp("flat.png");
-        save_image(&sample(), &p, &ExportOptions { keep_alpha: false, ..Default::default() }).unwrap();
+        save_image(&sample(), &p, &ExportOptions { keep_alpha: false, ..Default::default() }, None).unwrap();
         let img = image::open(&p).unwrap();
         assert!(!img.color().has_alpha());
         assert_eq!(img.to_rgb8().get_pixel(5, 5).0, [255, 255, 255]);

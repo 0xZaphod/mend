@@ -558,11 +558,13 @@ fn run_model(session: &mut Session, id: ModelId, src: &RgbaImage, mask: &GrayIma
     let rw = ((cw as f32 * scale).round() as u32).clamp(1, n);
     let rh = ((ch as f32 * scale).round() as u32).clamp(1, n);
     let src_r = if (rw, rh) == (cw, ch) { src.clone() } else { imageops::resize(src, rw, rh, imageops::FilterType::Lanczos3) };
-    let mask_r = if (rw, rh) == (cw, ch) {
-        mask.clone()
-    } else {
-        imageops::resize(mask, rw, rh, imageops::FilterType::Triangle)
-    };
+    // Shrinking a large crop turns the edge of the mask, or all of a thin stroke, into
+    // partly covered cells. Those still contain what's being removed, so any coverage
+    // counts as hole; otherwise the model sees the object and paints it back.
+    let binary = GrayImage::from_fn(cw, ch, |x, y| Luma([if mask.get_pixel(x, y).0[0] > 127 { 255 } else { 0 }]));
+    let shrunk = rw < cw || rh < ch;
+    let mask_r = if (rw, rh) == (cw, ch) { binary } else { imageops::resize(&binary, rw, rh, imageops::FilterType::Triangle) };
+    let threshold = if shrunk { 0 } else { 127 };
 
     let plane = (n * n) as usize;
     let mut rgb = vec![0u8; 3 * plane];
@@ -574,7 +576,7 @@ fn run_model(session: &mut Session, id: ModelId, src: &RgbaImage, mask: &GrayIma
             rgb[i] = p[0];
             rgb[plane + i] = p[1];
             rgb[2 * plane + i] = p[2];
-            hole[i] = x < rw && y < rh && mask_r.get_pixel(x, y).0[0] > 127;
+            hole[i] = x < rw && y < rh && mask_r.get_pixel(x, y).0[0] > threshold;
         }
     }
 
@@ -618,7 +620,8 @@ fn blend(out: &mut RgbaImage, filled: &RgbaImage, mask: &GrayImage, at: Rect) {
     alpha = imageops::blur(&alpha, grow);
     for (x, y, a) in alpha.enumerate_pixels() {
         // Re-saturate the blurred mask: full strength inside, soft ramp just outside.
-        let t = ((a.0[0] as f32 / 255.0) * 2.5).min(1.0);
+        // Everything masked is replaced completely, however small the spot.
+        let t = if mask.get_pixel(x, y).0[0] > 127 { 1.0 } else { ((a.0[0] as f32 / 255.0) * 2.5).min(1.0) };
         if t <= 0.0 {
             continue;
         }
@@ -633,6 +636,15 @@ fn blend(out: &mut RgbaImage, filled: &RgbaImage, mask: &GrayImage, at: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_spots_are_replaced_completely() {
+        let mut out = RgbaImage::from_pixel(40, 40, image::Rgba([0, 0, 0, 255]));
+        let filled = RgbaImage::from_pixel(40, 40, image::Rgba([140, 140, 140, 255]));
+        let mask = GrayImage::from_fn(40, 40, |x, y| Luma([if x == 20 && y == 20 { 255 } else { 0 }]));
+        blend(&mut out, &filled, &mask, Rect { x: 0, y: 0, w: 40, h: 40 });
+        assert_eq!(out.get_pixel(20, 20).0[0], 140);
+    }
 
     #[test]
     fn crop_is_clamped_and_covers_box() {
@@ -895,8 +907,10 @@ pub fn blur_background(
             }
         }
         let own = |js: std::ops::RangeInclusive<i32>| js.map(|j| membership(i, j)).sum::<f32>();
-        let far_cov = (1.0 - far_u).max(own(-l..=-1));
-        let near_cov = (1.0 - near_u).max(own(1..=l));
+        // A side too small to be rendered as a layer (e.g. a tiny corner of background) has
+        // no colour here; giving it weight would paint it black. The fill covers it.
+        let far_cov = if far_c > 0.0 { (1.0 - far_u).max(own(-l..=-1)) } else { 0.0 };
+        let near_cov = if near_c > 0.0 { (1.0 - near_u).max(own(1..=l)) } else { 0.0 };
         let (m0, a) = (membership(i, 0), alpha[i]);
         let sharp_w = (m0 + a).min(1.0);
         // Sharp parts use the unexpanded values, so they come out exactly as they were.
@@ -1438,6 +1452,17 @@ mod blur_tests {
         let matte = GrayImage::from_fn(200, 100, |x, _| Luma([if x < 100 { 255 } else { 0 }]));
         for kind in [BlurKind::Gaussian, BlurKind::Lens, BlurKind::Motion { angle: 30.0 }, BlurKind::Zoom] {
             check_kind(&img, &matte, kind);
+        }
+    }
+
+    #[test]
+    fn tiny_background_corner_is_not_painted_black() {
+        let img = RgbaImage::from_pixel(600, 450, image::Rgba([90, 150, 90, 255]));
+        let matte = GrayImage::from_fn(600, 450, |x, y| Luma([if x < 6 && y < 6 { 0 } else { 255 }]));
+        for kind in [BlurKind::Gaussian, BlurKind::Lens, BlurKind::Motion { angle: 30.0 }, BlurKind::Zoom] {
+            let out = blur_background(&img, &matte, None, kind, 100.0, false);
+            let g = out.get_pixel(1, 1).0[1];
+            assert!((140..=160).contains(&g), "{kind:?}: corner became {g}");
         }
     }
 
