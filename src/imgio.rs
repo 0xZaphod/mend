@@ -1,6 +1,7 @@
 //! Loading images the way they're meant to look, and writing files without ever leaving
 //! a damaged one behind.
 
+use crate::exif::Exif;
 use anyhow::{Context, Result, bail};
 use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageReader, Rgba};
 use std::io::Write;
@@ -15,19 +16,29 @@ pub const WHITE: f32 = 65535.0;
 
 pub struct Loaded {
     pub image: Photo,
-    /// Embedded RGB colour profile, to be written back on export.
+    pub meta: Meta,
+}
+
+/// What a file says about its image, to be written back on export.
+#[derive(Clone, Default)]
+pub struct Meta {
+    /// Embedded RGB colour profile.
     pub icc: Option<Vec<u8>>,
+    pub exif: Option<Exif>,
 }
 
 /// Opens an image by its content (the extension may be wrong), turned upright according
-/// to its orientation tag, together with its colour profile.
+/// to its orientation tag, together with its colour profile
+/// and metadata.
 pub fn load(path: &Path) -> Result<Loaded> {
-    let (img, icc) = decode(path)?;
-    Ok(Loaded { image: img.into_rgba16(), icc })
+    let (img, meta) = decode(path)?;
+    Ok(Loaded { image: img.into_rgba16(), meta })
 }
 
-pub fn decode(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>)> {
-    let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+pub fn decode(path: &Path) -> Result<(DynamicImage, Meta)> {
+    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    let is_tiff = reader.format() == Some(image::ImageFormat::Tiff);
+    let mut decoder = reader.into_decoder()?;
     // The same allocation limit `image::open` applies: a corrupt header mustn't be able
     // to request an absurd amount of memory.
     if decoder.total_bytes() > 512 << 20 {
@@ -35,9 +46,16 @@ pub fn decode(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>)> {
     }
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let icc = decoder.icc_profile().ok().flatten().filter(|p| is_rgb_profile(p));
+    let exif = if is_tiff {
+        std::fs::File::open(path).ok().and_then(|f| Exif::read(std::io::BufReader::new(f)))
+    } else {
+        // Some WebP files wrongly keep JPEG's "Exif" prefix.
+        let block = decoder.exif_metadata().ok().flatten();
+        block.and_then(|b| Exif::read(std::io::Cursor::new(b.strip_prefix(b"Exif\0\0").unwrap_or(&b))))
+    };
     let mut img = DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
-    Ok((img, icc))
+    Ok((img, Meta { icc, exif }))
 }
 
 /// We always write RGB, so a CMYK or greyscale source's profile must not be attached.

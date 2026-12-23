@@ -9,7 +9,8 @@ use eframe::egui::{
     self, Align2, Color32, ColorImage, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, TextureHandle,
     TextureOptions, Vec2, pos2, vec2,
 };
-use crate::imgio::Photo;
+use crate::exif::{self, Exif};
+use crate::imgio::{Meta, Photo};
 use image::{GrayImage, Luma};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -319,11 +320,13 @@ pub struct ExportOptions {
     pub keep_alpha: bool,
     /// Colour transparent areas are flattened onto (JPEG, or others without alpha).
     pub background: [u8; 3],
+    /// Write the source's Exif data (date, camera, GPS…).
+    pub keep_metadata: bool,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        Self { format: ExportFormat::Png, jpeg_quality: 92, scale: 1.0, keep_alpha: true, background: [255, 255, 255] }
+        Self { format: ExportFormat::Png, jpeg_quality: 92, scale: 1.0, keep_alpha: true, background: [255, 255, 255], keep_metadata: true }
     }
 }
 
@@ -571,8 +574,8 @@ struct Doc {
     /// Versions whose content is on disk: the opened file and the last export.
     opened_generation: u64,
     saved_generation: u64,
-    /// The source's colour profile, written back on export.
-    icc: Option<Vec<u8>>,
+    /// The source's colour profile and metadata, written back on export.
+    meta: Meta,
 }
 
 /// Image versions are unique across all opened images, so caches keyed by version
@@ -587,7 +590,7 @@ fn tex_scale_for(w: u32, h: u32, max_side: u32) -> f32 {
 }
 
 impl Doc {
-    fn new(ctx: &egui::Context, path: PathBuf, image: Photo, icc: Option<Vec<u8>>) -> Self {
+    fn new(ctx: &egui::Context, path: PathBuf, image: Photo, meta: Meta) -> Self {
         let image = Arc::new(image);
         let (w, h) = image.dimensions();
         let generation = next_generation();
@@ -617,7 +620,7 @@ impl Doc {
             redo: Vec::new(),
             opened_generation: generation,
             saved_generation: generation,
-            icc,
+            meta,
         }
     }
 
@@ -838,14 +841,14 @@ fn to_8bit(v: &[u16]) -> Vec<u8> {
 }
 
 /// Writes `img` to `path`. The format comes from the extension (PNG if unknown);
-/// quality, size and transparency from `opts`. `icc` is the source's colour profile.
-pub fn save_image(img: &Photo, path: &Path, opts: &ExportOptions, icc: Option<&[u8]>) -> Result<()> {
+/// quality, size and transparency from `opts`. `meta` comes from the source.
+pub fn save_image(img: &Photo, path: &Path, opts: &ExportOptions, meta: &Meta) -> Result<()> {
     let format = ExportFormat::from_path(path).unwrap_or(ExportFormat::Png);
     // Encoded completely before the target is touched, so a failure can't damage it.
-    imgio::write_atomic(path, &encode_image(img, format, opts, icc)?)
+    imgio::write_atomic(path, &encode_image(img, format, opts, meta)?)
 }
 
-fn encode_image(img: &Photo, format: ExportFormat, opts: &ExportOptions, icc: Option<&[u8]>) -> Result<Vec<u8>> {
+fn encode_image(img: &Photo, format: ExportFormat, opts: &ExportOptions, meta: &Meta) -> Result<Vec<u8>> {
     use image::{ExtendedColorType, ImageEncoder, codecs};
     let scale = opts.scale.clamp(0.01, 1.0);
     let scaled;
@@ -875,24 +878,32 @@ fn encode_image(img: &Photo, format: ExportFormat, opts: &ExportOptions, icc: Op
         rgb = flatten(img, opts.background);
         &rgb
     };
+    let icc = meta.icc.as_deref();
+    let exif = meta.exif.as_ref().filter(|_| opts.keep_metadata);
     if format == ExportFormat::Tiff {
-        return encode_tiff(samples, w, h, keep_alpha, icc);
+        return encode_tiff(samples, w, h, keep_alpha, icc, exif);
     }
+    let exif = exif.and_then(|e| e.to_block());
     let data = &to_8bit(samples);
     let color = if keep_alpha { ExtendedColorType::Rgba8 } else { ExtendedColorType::Rgb8 };
-    fn write(mut enc: impl ImageEncoder, icc: Option<&[u8]>, data: &[u8], w: u32, h: u32, color: ExtendedColorType) -> Result<()> {
+    fn write(mut enc: impl ImageEncoder, icc: Option<&[u8]>, exif: Option<Vec<u8>>, data: &[u8], (w, h): (u32, u32), color: ExtendedColorType) -> Result<()> {
         if let Some(icc) = icc
             && let Err(e) = enc.set_icc_profile(icc.to_vec())
         {
             log::warn!("colour profile not saved: {e}");
         }
+        if let Some(exif) = exif
+            && let Err(e) = enc.set_exif_metadata(exif)
+        {
+            log::warn!("metadata not saved: {e}");
+        }
         Ok(enc.write_image(data, w, h, color)?)
     }
     let mut out = Vec::new();
     match format {
-        ExportFormat::Jpeg => write(codecs::jpeg::JpegEncoder::new_with_quality(&mut out, opts.jpeg_quality.clamp(1, 100)), icc, data, w, h, color)?,
-        ExportFormat::Webp => write(codecs::webp::WebPEncoder::new_lossless(&mut out), icc, data, w, h, color)?,
-        ExportFormat::Png => write(codecs::png::PngEncoder::new(&mut out), icc, data, w, h, color)?,
+        ExportFormat::Jpeg => write(codecs::jpeg::JpegEncoder::new_with_quality(&mut out, opts.jpeg_quality.clamp(1, 100)), icc, exif, data, (w, h), color)?,
+        ExportFormat::Webp => write(codecs::webp::WebPEncoder::new_lossless(&mut out), icc, exif, data, (w, h), color)?,
+        ExportFormat::Png => write(codecs::png::PngEncoder::new(&mut out), icc, exif, data, (w, h), color)?,
         ExportFormat::Tiff => unreachable!("encoded above"),
     }
     Ok(out)
@@ -900,28 +911,65 @@ fn encode_image(img: &Photo, format: ExportFormat, opts: &ExportOptions, icc: Op
 
 /// 16-bit TIFF, losslessly compressed the way darktable and others write theirs. (The
 /// `image` crate's encoder can't compress or mark the fourth channel as alpha.)
-fn encode_tiff(samples: &[u16], w: u32, h: u32, alpha: bool, icc: Option<&[u8]>) -> Result<Vec<u8>> {
-    use tiff::encoder::{Compression, DeflateLevel, Predictor, TiffEncoder, colortype};
-    use tiff::tags::Tag;
-    fn write<C: colortype::ColorType<Inner = u16>>(out: &mut Vec<u8>, samples: &[u16], w: u32, h: u32, alpha: bool, icc: Option<&[u8]>) -> Result<()> {
+fn encode_tiff(samples: &[u16], w: u32, h: u32, alpha: bool, icc: Option<&[u8]>, exif: Option<&Exif>) -> Result<Vec<u8>> {
+    use tiff::Directory;
+    use tiff::encoder::{Compression, DeflateLevel, DirectoryEncoder, Predictor, TiffEncoder, TiffKindStandard, colortype};
+    use tiff::tags::{Tag, Type};
+    type Out<'a> = std::io::Cursor<&'a mut Vec<u8>>;
+    fn add(dir: &mut DirectoryEncoder<'_, Out<'_>, TiffKindStandard>, entries: &[exif::Entry]) -> Result<()> {
+        for e in entries {
+            let Some(ty) = Type::from_u16(e.ty) else { continue };
+            // Every platform Mend runs on is little-endian, like the file and the entries.
+            let value = dir.write_entry_bytes(ty, &e.data)?;
+            let mut d = Directory::empty();
+            d.extend([(Tag::from_u16_exhaustive(e.tag), value)]);
+            dir.extend_from(&d);
+        }
+        Ok(())
+    }
+    fn write<C: colortype::ColorType<Inner = u16>>(
+        out: &mut Vec<u8>,
+        samples: &[u16],
+        (w, h): (u32, u32),
+        alpha: bool,
+        icc: Option<&[u8]>,
+        exif: Option<&Exif>,
+    ) -> Result<()> {
         let mut enc = TiffEncoder::new(std::io::Cursor::new(out))?
             .with_compression(Compression::Deflate(DeflateLevel::Fast))
             .with_predictor(Predictor::Horizontal);
+        let mut pointers = Vec::new();
+        if let Some(x) = exif {
+            for (tag, entries) in [(Tag::ExifDirectory, &x.exif), (Tag::GpsDirectory, &x.gps)] {
+                if !entries.is_empty() {
+                    let mut dir = enc.extra_directory()?;
+                    add(&mut dir, entries)?;
+                    pointers.push((tag, dir.finish_with_offsets()?.offset));
+                }
+            }
+        }
         let mut img = enc.new_image::<C>(w, h)?;
+        let dir = img.encoder();
         if alpha {
             // 2 = unassociated: colours aren't premultiplied.
-            img.encoder().write_tag(Tag::ExtraSamples, &[2u16][..])?;
+            dir.write_tag(Tag::ExtraSamples, &[2u16][..])?;
         }
         if let Some(icc) = icc {
-            img.encoder().write_tag(Tag::IccProfile, icc)?;
+            dir.write_tag(Tag::IccProfile, icc)?;
+        }
+        if let Some(x) = exif {
+            add(dir, &x.main)?;
+        }
+        for (tag, at) in pointers {
+            dir.write_tag(tag, at)?;
         }
         Ok(img.write_data(samples)?)
     }
     let mut out = Vec::new();
     if alpha {
-        write::<colortype::RGBA16>(&mut out, samples, w, h, alpha, icc)?;
+        write::<colortype::RGBA16>(&mut out, samples, (w, h), alpha, icc, exif)?;
     } else {
-        write::<colortype::RGB16>(&mut out, samples, w, h, alpha, icc)?;
+        write::<colortype::RGB16>(&mut out, samples, (w, h), alpha, icc, exif)?;
     }
     Ok(out)
 }
@@ -1211,7 +1259,7 @@ impl MendApp {
     fn open_now(&mut self, ctx: &egui::Context, path: &Path) {
         match imgio::load(path) {
             Ok(img) => {
-                self.doc = Some(Doc::new(ctx, path.to_path_buf(), img.image, img.icc));
+                self.doc = Some(Doc::new(ctx, path.to_path_buf(), img.image, img.meta));
                 self.blur_focus = None;
                 self.picking_focus = false;
                 self.view.fit = true;
@@ -1300,7 +1348,7 @@ impl MendApp {
     fn write_export(&mut self, ctx: &egui::Context, p: PathBuf) {
         let Some(doc) = &mut self.doc else { return };
         let leave = self.leave_after_save.take();
-        match save_image(&doc.image, &p, &self.s.export, doc.icc.as_deref()) {
+        match save_image(&doc.image, &p, &self.s.export, &doc.meta) {
             Ok(()) => {
                 log::info!("exported {}", p.display());
                 self.status = format!("Exported {}", p.display());
@@ -1375,6 +1423,10 @@ impl MendApp {
                             ui.color_edit_button_srgb(&mut e.background);
                         }
                     });
+                    ui.end_row();
+
+                    ui.label("Metadata");
+                    ui.checkbox(&mut e.keep_metadata, "Keep").on_hover_text("Date, camera, lens, exposure and GPS position");
                     ui.end_row();
                 });
                 ui.add_space(8.0);
@@ -3483,7 +3535,7 @@ mod export_tests {
         let p = tmp("precious.webp");
         std::fs::write(&p, b"precious").unwrap();
         let wide = Photo::new(16_400, 2);
-        assert!(save_image(&wide, &p, &ExportOptions::default(), None).is_err());
+        assert!(save_image(&wide, &p, &ExportOptions::default(), &Meta::default()).is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"precious");
     }
 
@@ -3491,10 +3543,22 @@ mod export_tests {
     fn profile_orientation_and_wrong_extension() {
         let mut icc = vec![0u8; 200];
         icc[16..20].copy_from_slice(b"RGB ");
+        let meta = Meta { icc: Some(icc.clone()), exif: Some(crate::exif::tests::sample()) };
         for f in ExportFormat::ALL {
             let p = tmp(&format!("icc.{}", f.ext()));
-            save_image(&sample(), &p, &ExportOptions::default(), Some(&icc)).unwrap();
-            assert_eq!(imgio::load(&p).unwrap().icc.as_deref(), Some(icc.as_slice()), "{f:?}");
+            save_image(&sample(), &p, &ExportOptions::default(), &meta).unwrap();
+            let back = imgio::load(&p).unwrap().meta;
+            assert_eq!(back.icc.as_deref(), Some(icc.as_slice()), "{f:?}");
+            assert_eq!(back.exif.map(|mut e| {
+                // TIFF always states a resolution.
+                e.main.retain(|e| ![282, 283, 296].contains(&e.tag));
+                e
+            }), meta.exif, "{f:?}");
+            // Switched off, nothing personal is written.
+            save_image(&sample(), &p, &ExportOptions { keep_metadata: false, ..Default::default() }, &meta).unwrap();
+            let bytes = std::fs::read(&p).unwrap();
+            assert!(!bytes.windows(4).any(|w| w == b"SONY"), "{f:?}");
+            save_image(&sample(), &p, &ExportOptions::default(), &meta).unwrap();
         }
         // A PNG called .jpg opens all the same.
         std::fs::copy(tmp("icc.png"), tmp("really-png.jpg")).unwrap();
@@ -3503,7 +3567,7 @@ mod export_tests {
         // JPEG with an EXIF block saying "rotate 90° clockwise" (orientation 6).
         let img = Photo::from_fn(60, 40, |x, _| image::Rgba(if x < 30 { [64_000, 0, 0, 65535] } else { [0, 0, 64_000, 65535] }));
         let p = tmp("sideways.jpg");
-        save_image(&img, &p, &ExportOptions::default(), None).unwrap();
+        save_image(&img, &p, &ExportOptions::default(), &Meta::default()).unwrap();
         let jpg = std::fs::read(&p).unwrap();
         let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01".to_vec();
         exif.extend([0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]);
@@ -3547,7 +3611,7 @@ mod export_tests {
         for f in ExportFormat::ALL {
             let p = tmp(&format!("out.{}", f.ext()));
             let opts = ExportOptions { format: f, scale: 0.5, ..Default::default() };
-            save_image(&sample(), &p, &opts, None).unwrap();
+            save_image(&sample(), &p, &opts, &Meta::default()).unwrap();
             let back = image::open(&p).unwrap();
             assert_eq!((back.width(), back.height()), (100, 50), "{f:?}");
             // PNG/WebP keep alpha by default; JPEG can't.
@@ -3564,7 +3628,7 @@ mod export_tests {
                 image::Rgba([(x * 91 + 1) as u16, (y * 131 + 7) as u16, (x * y) as u16, a])
             });
             let p = tmp("deep.tif");
-            save_image(&img, &p, &ExportOptions::default(), None).unwrap();
+            save_image(&img, &p, &ExportOptions::default(), &Meta::default()).unwrap();
             let (back, _) = imgio::decode(&p).unwrap();
             assert_eq!(back.color(), if alpha { image::ColorType::Rgba16 } else { image::ColorType::Rgb16 });
             assert!(back.into_rgba16() == img, "alpha {alpha}");
@@ -3575,9 +3639,9 @@ mod export_tests {
     fn jpeg_quality_changes_size_and_alpha_is_flattened() {
         let (lo, hi) = (tmp("lo.jpg"), tmp("hi.jpg"));
         let mut opts = ExportOptions { jpeg_quality: 20, background: [0, 255, 0], ..Default::default() };
-        save_image(&sample(), &lo, &opts, None).unwrap();
+        save_image(&sample(), &lo, &opts, &Meta::default()).unwrap();
         opts.jpeg_quality = 98;
-        save_image(&sample(), &hi, &opts, None).unwrap();
+        save_image(&sample(), &hi, &opts, &Meta::default()).unwrap();
         assert!(std::fs::metadata(&lo).unwrap().len() < std::fs::metadata(&hi).unwrap().len());
         // Fully transparent strip becomes the (green) background.
         let p = image::open(&hi).unwrap().to_rgb8().get_pixel(5, 50).0;
@@ -3587,7 +3651,7 @@ mod export_tests {
     #[test]
     fn png_without_alpha_option_is_rgb() {
         let p = tmp("flat.png");
-        save_image(&sample(), &p, &ExportOptions { keep_alpha: false, ..Default::default() }, None).unwrap();
+        save_image(&sample(), &p, &ExportOptions { keep_alpha: false, ..Default::default() }, &Meta::default()).unwrap();
         let img = image::open(&p).unwrap();
         assert!(!img.color().has_alpha());
         assert_eq!(img.to_rgb8().get_pixel(5, 5).0, [255, 255, 255]);

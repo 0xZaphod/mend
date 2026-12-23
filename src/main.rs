@@ -4,6 +4,7 @@
 mod activate;
 mod app;
 mod engine;
+mod exif;
 mod imgio;
 mod models;
 mod update;
@@ -118,7 +119,7 @@ fn cli_segment(args: &[String]) -> Result<()> {
 
 fn cli_remove_bg(args: &[String]) -> Result<()> {
     let [input, output] = positional(args)[..] else { bail!("{USAGE}") };
-    let imgio::Loaded { image: img, icc } = open_image(input)?;
+    let imgio::Loaded { image: img, meta } = open_image(input)?;
     let mut engine = engine_for(args, ModelId::BiRefNet)?;
     let t = std::time::Instant::now();
     let (matte, _) = engine.matte(&img)?;
@@ -127,7 +128,7 @@ fn cli_remove_bg(args: &[String]) -> Result<()> {
         save_mask(&matte, m)?;
     }
     let out = app::apply_matte(&img, &matte);
-    app::save_image(&out, Path::new(output), &app::ExportOptions::default(), icc.as_deref())
+    app::save_image(&out, Path::new(output), &app::ExportOptions::default(), &meta)
 }
 
 fn cli_blur_bg(args: &[String]) -> Result<()> {
@@ -144,7 +145,7 @@ fn cli_blur_bg(args: &[String]) -> Result<()> {
         }
         None => None,
     };
-    let imgio::Loaded { image: img, icc } = open_image(input)?;
+    let imgio::Loaded { image: img, meta } = open_image(input)?;
     let mut engine = engine_for(args, ModelId::BiRefNet)?;
     let t = std::time::Instant::now();
     let (matte, _) = engine.matte(&img)?;
@@ -159,25 +160,25 @@ fn cli_blur_bg(args: &[String]) -> Result<()> {
     let opts = engine::DepthOptions { focus, dof };
     let out = engine::blur_background(&img, &matte, depth.as_ref().map(|d| (d, &opts)), kind, strength, !args.iter().any(|a| a == "--no-grain"));
     eprintln!("blurred in {:.1?}", t.elapsed());
-    app::save_image(&out, Path::new(output), &app::ExportOptions::default(), icc.as_deref())
+    app::save_image(&out, Path::new(output), &app::ExportOptions::default(), &meta)
 }
 
 fn cli_upscale(args: &[String]) -> Result<()> {
     let [input, output] = positional(args)[..] else { bail!("{USAGE}") };
     let model = flag(args, "--model").map_or(Some(ModelId::EsrganFast), ModelId::from_name).context("unknown --model")?;
     let factor: u32 = flag(args, "--scale").unwrap_or("4").parse().ok().filter(|f| [2, 4].contains(f)).context("--scale must be 2 or 4")?;
-    let imgio::Loaded { image: img, icc } = open_image(input)?;
+    let imgio::Loaded { image: img, meta } = open_image(input)?;
     let mut engine = engine_for(args, model)?;
     let t = std::time::Instant::now();
     let (out, _) = engine.upscale(&img, model, factor, |_| {})?;
     eprintln!("upscaled to {}x{} in {:.1?}", out.width(), out.height(), t.elapsed());
-    app::save_image(&out, Path::new(output), &app::ExportOptions::default(), icc.as_deref())
+    app::save_image(&out, Path::new(output), &app::ExportOptions::default(), &meta)
 }
 
 fn cli_inpaint(args: &[String]) -> Result<()> {
     let [input, mask, output] = positional(args)[..] else { bail!("{USAGE}") };
     let model = flag(args, "--model").map_or(Some(ModelId::Lama), ModelId::from_name).context("unknown --model")?;
-    let imgio::Loaded { image: img, icc } = open_image(input)?;
+    let imgio::Loaded { image: img, meta } = open_image(input)?;
     let (m, _) = imgio::decode(Path::new(mask)).with_context(|| format!("opening {mask}"))?;
     let m = if m.color().has_alpha() {
         // Painted-on-transparent masks: use alpha.
@@ -193,7 +194,7 @@ fn cli_inpaint(args: &[String]) -> Result<()> {
     let t = std::time::Instant::now();
     let (out, _) = engine.inpaint(&img, &m, model)?;
     eprintln!("inpainted in {:.1?}", t.elapsed());
-    app::save_image(&out, Path::new(output), &app::ExportOptions::default(), icc.as_deref())
+    app::save_image(&out, Path::new(output), &app::ExportOptions::default(), &meta)
 }
 
 fn cli_download(args: &[String]) -> Result<()> {

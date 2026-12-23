@@ -8,7 +8,7 @@ A desktop photo retoucher built on local AI models: remove objects, select subje
 - **Background:** remove it (transparent PNG/WebP), or blur it with a Gaussian, lens (bokeh), motion or zoom blur. The blur is depth-aware: it grows with distance from the focus, in front and behind, like a real lens.
 - **Upscale** 2× or 4× with Real-ESRGAN.
 - **Export mask…:** the subject or selection as a greyscale PNG, for use as a layer mask in other editors or as darktable's *external raster mask*.
-- **16-bit throughout:** a 16-bit TIFF from a raw editor can be exported as one again, with its colour profile and every untouched pixel unchanged.
+- **16-bit throughout:** a 16-bit TIFF from a raw editor can be exported as one again, with its colour profile, metadata and every untouched pixel unchanged.
 
 Models download on first use to `~/.local/share/mend/models` (`MEND_MODELS_DIR` overrides). **Models…** in the toolbar lists, downloads and deletes them.
 
