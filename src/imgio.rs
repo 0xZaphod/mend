@@ -2,12 +2,19 @@
 //! a damaged one behind.
 
 use anyhow::{Context, Result, bail};
-use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
+use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageReader, Rgba};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Photos are 16 bits per channel throughout, so a 16-bit TIFF from a raw editor comes back
+/// with its untouched pixels exactly as they were. 8-bit files convert there and back exactly.
+pub type Photo = ImageBuffer<Rgba<u16>, Vec<u16>>;
+
+/// Full scale of a `Photo` channel.
+pub const WHITE: f32 = 65535.0;
+
 pub struct Loaded {
-    pub image: RgbaImage,
+    pub image: Photo,
     /// Embedded RGB colour profile, to be written back on export.
     pub icc: Option<Vec<u8>>,
 }
@@ -16,7 +23,7 @@ pub struct Loaded {
 /// to its orientation tag, together with its colour profile.
 pub fn load(path: &Path) -> Result<Loaded> {
     let (img, icc) = decode(path)?;
-    Ok(Loaded { image: img.to_rgba8(), icc })
+    Ok(Loaded { image: img.into_rgba16(), icc })
 }
 
 pub fn decode(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>)> {

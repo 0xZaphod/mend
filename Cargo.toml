@@ -21,6 +21,8 @@ rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
+# Same version `image` reads TIFFs with; used directly for compressed 16-bit export.
+tiff = { version = "0.11.3", default-features = false, features = ["deflate"] }
 ureq = "3.6.0"
 zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 

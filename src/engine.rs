@@ -4,7 +4,8 @@
 
 use crate::models::{self, ModelId};
 use anyhow::{Context, Result, anyhow, bail};
-use image::{GrayImage, Luma, RgbaImage, imageops};
+use crate::imgio::{Photo, WHITE};
+use image::{GrayImage, Luma, imageops};
 use ort::{
     environment::Environment,
     ep,
@@ -185,7 +186,7 @@ impl Engine {
 
     /// Inpaints every masked region of `image`. `mask` is image-sized; >127 means "remove".
     /// Pixels outside the (feathered) mask are returned untouched.
-    pub fn inpaint(&mut self, image: &RgbaImage, mask: &GrayImage, id: ModelId) -> Result<(RgbaImage, Backend)> {
+    pub fn inpaint(&mut self, image: &Photo, mask: &GrayImage, id: ModelId) -> Result<(Photo, Backend)> {
         let regions = mask_regions(mask);
         if regions.is_empty() {
             bail!("nothing is masked");
@@ -207,7 +208,7 @@ impl Engine {
     // ------------------------------------------------------------ segmentation (SAM 2.1)
 
     /// Runs the SAM image encoder unless embeddings for `generation` are cached.
-    pub fn sam_embed(&mut self, image: &RgbaImage, generation: u64) -> Result<Backend> {
+    pub fn sam_embed(&mut self, image: &Photo, generation: u64) -> Result<Backend> {
         let backend = self.load(ModelId::Sam)?;
         let sessions = &mut self.sessions.get_mut(&ModelId::Sam).expect("loaded").0;
         if self.sam.as_ref().is_some_and(|c| c.generation == generation) {
@@ -262,7 +263,7 @@ impl Engine {
     // ------------------------------------------------------------ background removal
 
     /// Foreground matte (255 = subject) at image size.
-    pub fn matte(&mut self, image: &RgbaImage) -> Result<(GrayImage, Backend)> {
+    pub fn matte(&mut self, image: &Photo) -> Result<(GrayImage, Backend)> {
         let backend = self.load(ModelId::BiRefNet)?;
         let (w, h) = image.dimensions();
         let full = self.matte_pass(image)?;
@@ -305,7 +306,7 @@ impl Engine {
         Ok((out, backend))
     }
 
-    fn matte_pass(&mut self, image: &RgbaImage) -> Result<GrayImage> {
+    fn matte_pass(&mut self, image: &Photo) -> Result<GrayImage> {
         let sessions = &mut self.sessions.get_mut(&ModelId::BiRefNet).expect("loaded").0;
         let n = MATTE_SIZE as usize;
         let px = normalized_nchw(image, MATTE_SIZE, MATTE_SIZE, IMAGENET_MEAN, IMAGENET_STD);
@@ -323,7 +324,7 @@ impl Engine {
 
     /// Relative depth at image size (1 = nearest). Depth Anything V2 takes the image
     /// with its short side at 518 px and both sides a multiple of 14.
-    pub fn depth(&mut self, image: &RgbaImage) -> Result<(DepthMap, Backend)> {
+    pub fn depth(&mut self, image: &Photo) -> Result<(DepthMap, Backend)> {
         let backend = self.load(ModelId::Depth)?;
         let sessions = &mut self.sessions.get_mut(&ModelId::Depth).expect("loaded").0;
         let (w, h) = image.dimensions();
@@ -346,7 +347,7 @@ impl Engine {
 
     /// Upscales by `factor` (2 or 4; the model is 4×, 2× is downsampled from it) in
     /// overlapping tiles. `progress` gets 0..1.
-    pub fn upscale(&mut self, image: &RgbaImage, id: ModelId, factor: u32, mut progress: impl FnMut(f32)) -> Result<(RgbaImage, Backend)> {
+    pub fn upscale(&mut self, image: &Photo, id: ModelId, factor: u32, mut progress: impl FnMut(f32)) -> Result<(Photo, Backend)> {
         let backend = self.load(id)?;
         let sessions = &mut self.sessions.get_mut(&id).expect("loaded").0;
         let session = &mut sessions[0];
@@ -354,7 +355,7 @@ impl Engine {
         let t = UPSCALE_TILE;
         let step = t - 2 * UPSCALE_PAD;
         let (nx, ny) = (w.div_ceil(step), h.div_ceil(step));
-        let mut out = image::RgbImage::new(w * 4, h * 4);
+        let mut out = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::new(w * 4, h * 4);
         let plane = (t * t) as usize;
         for ty in 0..ny {
             for tx in 0..nx {
@@ -370,7 +371,7 @@ impl Engine {
                         let p = image.get_pixel(sx, sy).0;
                         let i = (y * t + x) as usize;
                         for c in 0..3 {
-                            buf[c * plane + i] = p[c] as f32 / 255.0;
+                            buf[c * plane + i] = p[c] as f32 / WHITE;
                         }
                     }
                 }
@@ -390,7 +391,7 @@ impl Engine {
                             break;
                         }
                         let i = y as usize * ot + x as usize;
-                        let px = std::array::from_fn(|c| (d[c * oplane + i].clamp(0.0, 1.0) * 255.0).round() as u8);
+                        let px = std::array::from_fn(|c| (d[c * oplane + i].clamp(0.0, 1.0) * WHITE).round() as u16);
                         out.put_pixel(gx, gy, image::Rgb(px));
                     }
                 }
@@ -398,16 +399,16 @@ impl Engine {
             }
         }
         // Alpha isn't modelled: scale it conventionally.
-        let alpha_used = image.pixels().any(|p| p.0[3] < 255);
+        let alpha_used = image.pixels().any(|p| p.0[3] < u16::MAX);
         let (fw, fh) = (w * factor, h * factor);
         let rgb = if factor == 4 { out } else { imageops::resize(&out, fw, fh, imageops::FilterType::Lanczos3) };
         let alpha = alpha_used.then(|| {
-            let a = GrayImage::from_fn(w, h, |x, y| Luma([image.get_pixel(x, y).0[3]]));
+            let a = image::ImageBuffer::<Luma<u16>, Vec<u16>>::from_fn(w, h, |x, y| Luma([image.get_pixel(x, y).0[3]]));
             imageops::resize(&a, fw, fh, imageops::FilterType::Lanczos3)
         });
-        let res = RgbaImage::from_fn(fw, fh, |x, y| {
+        let res = Photo::from_fn(fw, fh, |x, y| {
             let p = rgb.get_pixel(x, y).0;
-            image::Rgba([p[0], p[1], p[2], alpha.as_ref().map_or(255, |a| a.get_pixel(x, y).0[0])])
+            image::Rgba([p[0], p[1], p[2], alpha.as_ref().map_or(u16::MAX, |a| a.get_pixel(x, y).0[0])])
         });
         Ok((res, backend))
     }
@@ -436,13 +437,13 @@ fn bbox_above(m: &GrayImage, threshold: u8) -> Option<Rect> {
 
 /// Resizes to `w`×`h` (aspect not kept, as SAM/BiRefNet expect) and returns
 /// mean/std-normalised NCHW floats.
-fn normalized_nchw(image: &RgbaImage, w: u32, h: u32, mean: [f32; 3], std: [f32; 3]) -> Vec<f32> {
+fn normalized_nchw(image: &Photo, w: u32, h: u32, mean: [f32; 3], std: [f32; 3]) -> Vec<f32> {
     let r = imageops::resize(image, w, h, imageops::FilterType::Triangle);
     let plane = (w * h) as usize;
     let mut v = vec![0f32; 3 * plane];
     for (i, p) in r.pixels().enumerate() {
         for c in 0..3 {
-            v[c * plane + i] = (p.0[c] as f32 / 255.0 - mean[c]) / std[c];
+            v[c * plane + i] = (p.0[c] as f32 / WHITE - mean[c]) / std[c];
         }
     }
     v
@@ -551,7 +552,7 @@ fn crop_for(r: Rect, img_w: u32, img_h: u32) -> Rect {
 
 /// Runs the model on one crop: letterboxes it into a 512² canvas (edge-replicated
 /// padding, unmasked), and returns the result at the crop's original size.
-fn run_model(session: &mut Session, id: ModelId, src: &RgbaImage, mask: &GrayImage) -> Result<RgbaImage> {
+fn run_model(session: &mut Session, id: ModelId, src: &Photo, mask: &GrayImage) -> Result<Photo> {
     let (cw, ch) = src.dimensions();
     let n = MODEL_SIZE;
     let scale = n as f32 / cw.max(ch) as f32;
@@ -567,7 +568,7 @@ fn run_model(session: &mut Session, id: ModelId, src: &RgbaImage, mask: &GrayIma
     let threshold = if shrunk { 0 } else { 127 };
 
     let plane = (n * n) as usize;
-    let mut rgb = vec![0u8; 3 * plane];
+    let mut rgb = vec![0u16; 3 * plane];
     let mut hole = vec![false; plane];
     for y in 0..n {
         for x in 0..n {
@@ -582,21 +583,23 @@ fn run_model(session: &mut Session, id: ModelId, src: &RgbaImage, mask: &GrayIma
 
     let shape = [1usize, 3, n as usize, n as usize];
     let mshape = [1usize, 1, n as usize, n as usize];
-    let out_rgb: Vec<u8> = match id {
+    let out_rgb: Vec<u16> = match id {
         ModelId::Lama => {
             // LaMa: image 0..1 float, mask 1 = hole; output 0..255 float.
-            let img: Vec<f32> = rgb.iter().map(|&v| v as f32 / 255.0).collect();
+            let img: Vec<f32> = rgb.iter().map(|&v| v as f32 / WHITE).collect();
             let m: Vec<f32> = hole.iter().map(|&h| if h { 1.0 } else { 0.0 }).collect();
             let outs = session.run(ort::inputs![Tensor::from_array((shape, img))?, Tensor::from_array((mshape, m))?])?;
             let (_, d) = outs[0].try_extract_tensor::<f32>()?;
-            d.iter().map(|&v| v.clamp(0.0, 255.0).round() as u8).collect()
+            d.iter().map(|&v| (v.clamp(0.0, 255.0) / 255.0 * WHITE).round() as u16).collect()
         }
         ModelId::Migan => {
             // MI-GAN pipeline: uint8 image, uint8 mask with 255 = keep, 0 = hole; uint8 output.
+            let rgb8: Vec<u8> = rgb.iter().map(|&v| ((v as u32 + 128) / 257) as u8).collect();
             let m: Vec<u8> = hole.iter().map(|&h| if h { 0 } else { 255 }).collect();
-            let outs = session.run(ort::inputs![Tensor::from_array((shape, rgb))?, Tensor::from_array((mshape, m))?])?;
+            let outs = session.run(ort::inputs![Tensor::from_array((shape, rgb8.clone()))?, Tensor::from_array((mshape, m))?])?;
             let (_, d) = outs[0].try_extract_tensor::<u8>()?;
-            d.to_vec()
+            // Where the model passed the photo through, keep its full 16 bits.
+            d.iter().enumerate().map(|(i, &v)| if rgb8.get(i) == Some(&v) { rgb[i] } else { v as u16 * 257 }).collect()
         }
         other => bail!("{} is not an inpainting model", other.info().name),
     };
@@ -604,17 +607,17 @@ fn run_model(session: &mut Session, id: ModelId, src: &RgbaImage, mask: &GrayIma
         bail!("unexpected model output size {}", out_rgb.len());
     }
 
-    let mut res = RgbaImage::new(rw, rh);
+    let mut res = Photo::new(rw, rh);
     for (x, y, p) in res.enumerate_pixels_mut() {
         let i = (y * n + x) as usize;
-        *p = image::Rgba([out_rgb[i], out_rgb[plane + i], out_rgb[2 * plane + i], 255]);
+        *p = image::Rgba([out_rgb[i], out_rgb[plane + i], out_rgb[2 * plane + i], u16::MAX]);
     }
     Ok(if (rw, rh) == (cw, ch) { res } else { imageops::resize(&res, cw, ch, imageops::FilterType::Lanczos3) })
 }
 
 /// Copies `filled` into `out` inside the mask, with a slightly grown and feathered
 /// edge so the patch blends without a seam. Alpha of the original is preserved.
-fn blend(out: &mut RgbaImage, filled: &RgbaImage, mask: &GrayImage, at: Rect) {
+fn blend(out: &mut Photo, filled: &Photo, mask: &GrayImage, at: Rect) {
     let grow = 3.0f32;
     let mut alpha = GrayImage::from_fn(mask.width(), mask.height(), |x, y| Luma([if mask.get_pixel(x, y).0[0] > 127 { 255 } else { 0 }]));
     alpha = imageops::blur(&alpha, grow);
@@ -628,7 +631,7 @@ fn blend(out: &mut RgbaImage, filled: &RgbaImage, mask: &GrayImage, at: Rect) {
         let f = filled.get_pixel(x, y).0;
         let o = out.get_pixel_mut(at.x + x, at.y + y);
         for c in 0..3 {
-            o.0[c] = (o.0[c] as f32 * (1.0 - t) + f[c] as f32 * t).round() as u8;
+            o.0[c] = (o.0[c] as f32 * (1.0 - t) + f[c] as f32 * t).round() as u16;
         }
     }
 }
@@ -639,11 +642,11 @@ mod tests {
 
     #[test]
     fn tiny_spots_are_replaced_completely() {
-        let mut out = RgbaImage::from_pixel(40, 40, image::Rgba([0, 0, 0, 255]));
-        let filled = RgbaImage::from_pixel(40, 40, image::Rgba([140, 140, 140, 255]));
+        let mut out = Photo::from_pixel(40, 40, image::Rgba([0, 0, 0, u16::MAX]));
+        let filled = Photo::from_pixel(40, 40, image::Rgba([36_000, 36_000, 36_000, u16::MAX]));
         let mask = GrayImage::from_fn(40, 40, |x, y| Luma([if x == 20 && y == 20 { 255 } else { 0 }]));
         blend(&mut out, &filled, &mask, Rect { x: 0, y: 0, w: 40, h: 40 });
-        assert_eq!(out.get_pixel(20, 20).0[0], 140);
+        assert_eq!(out.get_pixel(20, 20).0[0], 36_000);
     }
 
     #[test]
@@ -761,13 +764,13 @@ type Planes = [Vec<f32>; 3];
 /// ghosts through hair, horns or fur. `grain` re-adds noise matching the photo's own in
 /// blurred areas, which otherwise look unnaturally clean.
 pub fn blur_background(
-    image: &RgbaImage,
+    image: &Photo,
     matte: &GrayImage,
     depth: Option<(&DepthMap, &DepthOptions)>,
     kind: BlurKind,
     strength: f32,
     grain: bool,
-) -> RgbaImage {
+) -> Photo {
     let (w, h) = image.dimensions();
     let radius = (strength.clamp(0.0, 100.0) / 100.0) * 0.1 * w.max(h) as f32;
     if w == 0 || h == 0 || radius < 1.0 {
@@ -786,8 +789,8 @@ pub fn blur_background(
     };
 
     // Linear light.
-    let lin: Planes = std::array::from_fn(|c| image.pixels().map(|p| srgb_to_linear(p.0[c] as f32 / 255.0)).collect());
-    let luma: Vec<f32> = image.pixels().map(|p| (0.299 * p.0[0] as f32 + 0.587 * p.0[1] as f32 + 0.114 * p.0[2] as f32) / 255.0).collect();
+    let lin: Planes = std::array::from_fn(|c| image.pixels().map(|p| srgb_to_linear(p.0[c] as f32 / WHITE)).collect());
+    let luma: Vec<f32> = image.pixels().map(|p| (0.299 * p.0[0] as f32 + 0.587 * p.0[1] as f32 + 0.114 * p.0[2] as f32) / WHITE).collect();
 
     // Subject mask snapped to edges, and the subject's own colour at its edges.
     let has_subject = alpha.iter().any(|&a| a > 0.5);
@@ -948,9 +951,14 @@ pub fn blur_background(
                     let i = first + k;
                     let col = composite(i);
                     let blurred = defocus[i].abs() * (1.0 - alpha[i]);
-                    let noise = if sigma > 0.0 && blurred > 0.0 { gaussian(&mut rng) * sigma * blurred.min(1.0) * 255.0 } else { 0.0 };
+                    let noise = if sigma > 0.0 && blurred > 0.0 { gaussian(&mut rng) * sigma * blurred.min(1.0) * WHITE } else { 0.0 };
                     for c in 0..3 {
-                        p[c] = (linear_to_srgb(col[c]) * 255.0 + noise).round().clamp(0.0, 255.0) as u8;
+                        let v = (linear_to_srgb(col[c]) * WHITE + noise).round().clamp(0.0, WHITE) as u16;
+                        // Sharp pixels went to linear light and back, which can be off by a
+                        // step or two of 65535; keep those exactly as they were.
+                        if v.abs_diff(p[c]) > 2 {
+                            p[c] = v;
+                        }
                     }
                 }
             });
@@ -1445,9 +1453,9 @@ mod blur_tests {
     #[test]
     fn subject_stays_sharp_background_blurs() {
         // Checkerboard image; subject = left half.
-        let img = RgbaImage::from_fn(200, 100, |x, y| {
-            let v = if (x / 4 + y / 4) % 2 == 0 { 255 } else { 0 };
-            image::Rgba([v, v, v, 255])
+        let img = Photo::from_fn(200, 100, |x, y| {
+            let v = if (x / 4 + y / 4) % 2 == 0 { u16::MAX } else { 0 };
+            image::Rgba([v, v, v, u16::MAX])
         });
         let matte = GrayImage::from_fn(200, 100, |x, _| Luma([if x < 100 { 255 } else { 0 }]));
         for kind in [BlurKind::Gaussian, BlurKind::Lens, BlurKind::Motion { angle: 30.0 }, BlurKind::Zoom] {
@@ -1457,11 +1465,11 @@ mod blur_tests {
 
     #[test]
     fn tiny_background_corner_is_not_painted_black() {
-        let img = RgbaImage::from_pixel(600, 450, image::Rgba([90, 150, 90, 255]));
+        let img = Photo::from_pixel(600, 450, image::Rgba([90 * 257, 150 * 257, 90 * 257, u16::MAX]));
         let matte = GrayImage::from_fn(600, 450, |x, y| Luma([if x < 6 && y < 6 { 0 } else { 255 }]));
         for kind in [BlurKind::Gaussian, BlurKind::Lens, BlurKind::Motion { angle: 30.0 }, BlurKind::Zoom] {
             let out = blur_background(&img, &matte, None, kind, 100.0, false);
-            let g = out.get_pixel(1, 1).0[1];
+            let g = out.get_pixel(1, 1).0[1] / 257;
             assert!((140..=160).contains(&g), "{kind:?}: corner became {g}");
         }
     }
@@ -1469,9 +1477,9 @@ mod blur_tests {
     #[test]
     fn depth_blur_keeps_focus_plane_sharp() {
         // Checkerboard; depth rises left→right; no subject; focus on the left edge.
-        let img = RgbaImage::from_fn(300, 100, |x, y| {
-            let v = if (x / 3 + y / 3) % 2 == 0 { 255 } else { 0 };
-            image::Rgba([v, v, v, 255])
+        let img = Photo::from_fn(300, 100, |x, y| {
+            let v = if (x / 3 + y / 3) % 2 == 0 { u16::MAX } else { 0 };
+            image::Rgba([v, v, v, u16::MAX])
         });
         let matte = GrayImage::new(300, 100);
         let depth = DepthMap::from_fn(300, 100, |x, _| Luma([x as f32 / 299.0]));
@@ -1480,20 +1488,20 @@ mod blur_tests {
         // In focus: untouched.
         assert_eq!(out.get_pixel(10, 50), img.get_pixel(10, 50));
         // Far from the focus depth: blurred (neighbours of a 3px checker end up similar).
-        let (p, q) = (out.get_pixel(280, 50).0[0] as i32, out.get_pixel(283, 50).0[0] as i32);
+        let (p, q) = ((out.get_pixel(280, 50).0[0] / 257) as i32, (out.get_pixel(283, 50).0[0] / 257) as i32);
         assert!((p - q).abs() < 25 && (150..=230).contains(&p), "far pixels {p} {q}");
     }
 
-    fn check_kind(img: &RgbaImage, matte: &GrayImage, kind: BlurKind) {
+    fn check_kind(img: &Photo, matte: &GrayImage, kind: BlurKind) {
         let out = blur_background(img, matte, None, kind, 50.0, false);
         // Subject pixels unchanged.
         assert_eq!(out.get_pixel(10, 10), img.get_pixel(10, 10));
         // Background deep inside is blurred: neighbouring pixels of a 4px checker end up
         // similar, around 188: the average of black and white in linear light (a dense
         // bright texture isn't a point light, so no highlight boost).
-        let (p, q) = (out.get_pixel(170, 50).0[0] as i32, out.get_pixel(174, 50).0[0] as i32);
+        let (p, q) = ((out.get_pixel(170, 50).0[0] / 257) as i32, (out.get_pixel(174, 50).0[0] / 257) as i32);
         assert!((p - q).abs() < 25 && (150..=230).contains(&p), "{kind:?}: background pixels {p} {q}");
         // Alpha preserved.
-        assert_eq!(out.get_pixel(170, 50).0[3], 255);
+        assert_eq!(out.get_pixel(170, 50).0[3], u16::MAX);
     }
 }

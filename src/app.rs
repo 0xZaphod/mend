@@ -9,8 +9,10 @@ use eframe::egui::{
     self, Align2, Color32, ColorImage, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, TextureHandle,
     TextureOptions, Vec2, pos2, vec2,
 };
-use image::{GrayImage, Luma, RgbaImage};
+use crate::imgio::Photo;
+use image::{GrayImage, Luma};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -18,7 +20,7 @@ use std::time::{Duration, Instant};
 const MAX_TEX: u32 = 8192;
 const MAX_UNDO: usize = 30;
 /// Rough memory budget for undo history.
-const MAX_UNDO_BYTES: usize = 1 << 30;
+const MAX_UNDO_BYTES: usize = 3 << 29;
 /// Refuse upscales larger than this many output pixels.
 const MAX_UPSCALE_PIXELS: u64 = 200_000_000;
 /// Default brush overlay colour (unmultiplied RGBA).
@@ -264,15 +266,18 @@ pub enum ExportFormat {
     Png,
     Jpeg,
     Webp,
+    /// 16 bits per channel, for round trips with raw editors.
+    Tiff,
 }
 
 impl ExportFormat {
-    const ALL: [ExportFormat; 3] = [ExportFormat::Png, ExportFormat::Jpeg, ExportFormat::Webp];
+    const ALL: [ExportFormat; 4] = [ExportFormat::Png, ExportFormat::Jpeg, ExportFormat::Webp, ExportFormat::Tiff];
     fn label(self) -> &'static str {
         match self {
             ExportFormat::Png => "PNG",
             ExportFormat::Jpeg => "JPEG",
             ExportFormat::Webp => "WebP (lossless)",
+            ExportFormat::Tiff => "TIFF (16-bit)",
         }
     }
     fn ext(self) -> &'static str {
@@ -280,6 +285,7 @@ impl ExportFormat {
             ExportFormat::Png => "png",
             ExportFormat::Jpeg => "jpg",
             ExportFormat::Webp => "webp",
+            ExportFormat::Tiff => "tif",
         }
     }
     fn extensions(self) -> &'static [&'static str] {
@@ -287,6 +293,7 @@ impl ExportFormat {
             ExportFormat::Png => &["png"],
             ExportFormat::Jpeg => &["jpg", "jpeg"],
             ExportFormat::Webp => &["webp"],
+            ExportFormat::Tiff => &["tif", "tiff"],
         }
     }
     fn from_path(p: &Path) -> Option<Self> {
@@ -294,6 +301,7 @@ impl ExportFormat {
             "png" => Some(ExportFormat::Png),
             "jpg" | "jpeg" => Some(ExportFormat::Jpeg),
             "webp" => Some(ExportFormat::Webp),
+            "tif" | "tiff" => Some(ExportFormat::Tiff),
             _ => None,
         }
     }
@@ -307,9 +315,9 @@ pub struct ExportOptions {
     pub jpeg_quality: u8,
     /// Output size relative to the image, 0.1–1.0.
     pub scale: f32,
-    /// PNG/WebP: keep the alpha channel. JPEG is always flattened onto `background`.
+    /// PNG/WebP/TIFF: keep the alpha channel. JPEG is always flattened onto `background`.
     pub keep_alpha: bool,
-    /// Colour transparent areas are flattened onto (JPEG, or PNG/WebP without alpha).
+    /// Colour transparent areas are flattened onto (JPEG, or others without alpha).
     pub background: [u8; 3],
 }
 
@@ -323,17 +331,17 @@ impl Default for ExportOptions {
 
 enum Job {
     Load(ModelId, Device),
-    Inpaint { image: RgbaImage, mask: GrayImage, model: ModelId, generation: u64, device: Device },
+    Inpaint { image: Arc<Photo>, mask: GrayImage, model: ModelId, generation: u64, device: Device },
     /// `image` is only sent when the worker hasn't embedded this `generation` yet.
     /// `busy`: this job set the busy indicator and must clear it.
-    Select { image: Option<RgbaImage>, generation: u64, points: Vec<SamPoint>, busy: bool, device: Device },
-    Matte { image: RgbaImage, generation: u64, purpose: MattePurpose, device: Device },
-    Upscale { image: RgbaImage, model: ModelId, factor: u32, generation: u64, device: Device },
+    Select { image: Option<Arc<Photo>>, generation: u64, points: Vec<SamPoint>, busy: bool, device: Device },
+    Matte { image: Arc<Photo>, generation: u64, purpose: MattePurpose, device: Device },
+    Upscale { image: Arc<Photo>, model: ModelId, factor: u32, generation: u64, device: Device },
     /// Blur behind the subject; `matte` is reused when already known for this image.
     /// `matte`/`depth` are reused when already known for this image; `depth_opts` set
     /// = depth-aware blur (computes the depth map if not given).
     Blur {
-        image: RgbaImage,
+        image: Arc<Photo>,
         matte: Option<GrayImage>,
         depth: Option<DepthMap>,
         depth_opts: Option<DepthOptions>,
@@ -349,7 +357,7 @@ enum Job {
 
 /// A blurred image plus what produced it, kept so other settings can re-render it.
 struct BlurResult {
-    image: RgbaImage,
+    image: Photo,
     inputs: BlurInputs,
     /// The model that ran last (subject or depth) and where.
     backend: Option<(ModelId, Backend)>,
@@ -359,7 +367,7 @@ struct BlurResult {
 /// The unblurred image and the analysis it needs (matte, optional depth).
 #[derive(Clone)]
 struct BlurInputs {
-    source: RgbaImage,
+    source: Arc<Photo>,
     /// Version of `source`, so its matte/depth are reused once it is current again
     /// (e.g. after undoing the blur).
     source_generation: u64,
@@ -406,11 +414,11 @@ type JobResult<T> = Result<T, String>;
 
 enum Event {
     Loaded(ModelId, JobResult<Backend>),
-    Inpainted { generation: u64, result: JobResult<(RgbaImage, Backend, Duration)> },
+    Inpainted { generation: u64, result: JobResult<(Photo, Backend, Duration)> },
     /// `None` mask: only the image was encoded (no points yet).
     Selected { generation: u64, points: usize, busy: bool, result: JobResult<(Option<GrayImage>, Backend)> },
     Matted { generation: u64, purpose: MattePurpose, result: JobResult<(GrayImage, Backend, Duration)> },
-    Upscaled { generation: u64, result: JobResult<(RgbaImage, Backend, Duration)> },
+    Upscaled { generation: u64, result: JobResult<(Photo, Backend, Duration)> },
     /// The worker panicked; all job state must be reset.
     WorkerFailed(String),
     /// `manual`: the user asked, so report failure and "up to date" too.
@@ -534,8 +542,9 @@ fn with_engine<T>(slot: &mut Option<Engine>, device: Device, f: impl FnOnce(&mut
 struct Doc {
     path: PathBuf,
     save_path: Option<PathBuf>,
-    image: RgbaImage,
-    original: RgbaImage,
+    /// Shared with the undo history and running jobs; never modified in place.
+    image: Arc<Photo>,
+    original: Arc<Photo>,
     /// Bumped whenever `image` changes; keys cached SAM embeddings and mattes.
     generation: u64,
     /// Painted brush mask (255 = remove).
@@ -557,8 +566,8 @@ struct Doc {
     orig_tex: Option<TextureHandle>,
     mask_tex: TextureHandle,
     /// Earlier/later images with their versions, so caches keyed by version stay valid.
-    undo: Vec<(RgbaImage, u64)>,
-    redo: Vec<(RgbaImage, u64)>,
+    undo: Vec<(Arc<Photo>, u64)>,
+    redo: Vec<(Arc<Photo>, u64)>,
     /// Versions whose content is on disk: the opened file and the last export.
     opened_generation: u64,
     saved_generation: u64,
@@ -578,7 +587,8 @@ fn tex_scale_for(w: u32, h: u32, max_side: u32) -> f32 {
 }
 
 impl Doc {
-    fn new(ctx: &egui::Context, path: PathBuf, image: RgbaImage, icc: Option<Vec<u8>>) -> Self {
+    fn new(ctx: &egui::Context, path: PathBuf, image: Photo, icc: Option<Vec<u8>>) -> Self {
+        let image = Arc::new(image);
         let (w, h) = image.dimensions();
         let generation = next_generation();
         let max_tex = (ctx.input(|i| i.max_texture_side) as u32).clamp(256, MAX_TEX);
@@ -625,12 +635,12 @@ impl Doc {
     }
 
     /// Replaces the image (any size). Masks, selection and cached results are reset.
-    fn set_image(&mut self, img: RgbaImage) {
-        self.set_image_as(img, next_generation());
+    fn set_image(&mut self, img: Photo) {
+        self.set_image_as(Arc::new(img), next_generation());
     }
 
     /// Replaces the image and gives it version `generation` (restored on undo/redo).
-    fn set_image_as(&mut self, img: RgbaImage, generation: u64) {
+    fn set_image_as(&mut self, img: Arc<Photo>, generation: u64) {
         // The mask always matches the image being replaced.
         let resized = img.dimensions() != self.mask.dimensions();
         self.image = img;
@@ -652,10 +662,10 @@ impl Doc {
     }
 
     /// Applies an edit: the current image goes on the undo stack.
-    fn commit(&mut self, img: RgbaImage) {
+    fn commit(&mut self, img: Photo) {
         self.undo.push((std::mem::take(&mut self.image), self.generation));
         // Keep memory bounded: fewer steps for big images.
-        let limit = (MAX_UNDO_BYTES / img.as_raw().len().max(1)).clamp(2, MAX_UNDO);
+        let limit = (MAX_UNDO_BYTES / size_of_val(img.as_raw().as_slice()).max(1)).clamp(2, MAX_UNDO);
         while self.undo.len() > limit {
             self.undo.remove(0);
         }
@@ -664,7 +674,7 @@ impl Doc {
     }
 
     /// Replaces the image without a new undo step (re-rendering the last edit).
-    fn replace(&mut self, img: RgbaImage) {
+    fn replace(&mut self, img: Photo) {
         self.redo.clear();
         self.set_image(img);
     }
@@ -811,27 +821,32 @@ fn dilate(m: &GrayImage, r: u32) -> GrayImage {
     pass(&pass(m, true), false)
 }
 
-fn to_color_image(img: &RgbaImage, scale: f32) -> ColorImage {
+fn to_color_image(img: &Photo, scale: f32) -> ColorImage {
     if scale < 1.0 {
         let w = ((img.width() as f32 * scale).round() as u32).max(1);
         let h = ((img.height() as f32 * scale).round() as u32).max(1);
         let small = image::imageops::resize(img, w, h, image::imageops::FilterType::Triangle);
-        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], small.as_raw())
+        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &to_8bit(small.as_raw()))
     } else {
-        ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
+        ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &to_8bit(img.as_raw()))
     }
+}
+
+/// Rounds to 8 bits per channel; exact for values that came from 8 bits.
+fn to_8bit(v: &[u16]) -> Vec<u8> {
+    v.iter().map(|&v| ((v as u32 + 128) / 257) as u8).collect()
 }
 
 /// Writes `img` to `path`. The format comes from the extension (PNG if unknown);
 /// quality, size and transparency from `opts`. `icc` is the source's colour profile.
-pub fn save_image(img: &RgbaImage, path: &Path, opts: &ExportOptions, icc: Option<&[u8]>) -> Result<()> {
+pub fn save_image(img: &Photo, path: &Path, opts: &ExportOptions, icc: Option<&[u8]>) -> Result<()> {
     let format = ExportFormat::from_path(path).unwrap_or(ExportFormat::Png);
     // Encoded completely before the target is touched, so a failure can't damage it.
     imgio::write_atomic(path, &encode_image(img, format, opts, icc)?)
 }
 
-fn encode_image(img: &RgbaImage, format: ExportFormat, opts: &ExportOptions, icc: Option<&[u8]>) -> Result<Vec<u8>> {
-    use image::{DynamicImage, ExtendedColorType, ImageEncoder, codecs};
+fn encode_image(img: &Photo, format: ExportFormat, opts: &ExportOptions, icc: Option<&[u8]>) -> Result<Vec<u8>> {
+    use image::{ExtendedColorType, ImageEncoder, codecs};
     let scale = opts.scale.clamp(0.01, 1.0);
     let scaled;
     let img = if scale < 1.0 {
@@ -846,19 +861,25 @@ fn encode_image(img: &RgbaImage, format: ExportFormat, opts: &ExportOptions, icc
     let max_side = match format {
         ExportFormat::Webp => 16383,
         ExportFormat::Jpeg => 65535,
-        ExportFormat::Png => u32::MAX,
+        ExportFormat::Png | ExportFormat::Tiff => u32::MAX,
     };
     if w.max(h) > max_side {
         anyhow::bail!("{} images can be at most {max_side} px on a side (this one is {w}×{h}); use PNG or a smaller size", format.label());
     }
-    let has_alpha = img.pixels().any(|p| p.0[3] < 255);
+    let has_alpha = img.pixels().any(|p| p.0[3] < u16::MAX);
+    let keep_alpha = has_alpha && opts.keep_alpha && format != ExportFormat::Jpeg;
     let rgb;
-    let (data, color): (&[u8], _) = if has_alpha && opts.keep_alpha && format != ExportFormat::Jpeg {
-        (img.as_raw(), ExtendedColorType::Rgba8)
+    let samples: &[u16] = if keep_alpha {
+        img.as_raw()
     } else {
-        rgb = if has_alpha { flatten(img, opts.background) } else { DynamicImage::ImageRgba8(img.clone()).to_rgb8() };
-        (rgb.as_raw(), ExtendedColorType::Rgb8)
+        rgb = flatten(img, opts.background);
+        &rgb
     };
+    if format == ExportFormat::Tiff {
+        return encode_tiff(samples, w, h, keep_alpha, icc);
+    }
+    let data = &to_8bit(samples);
+    let color = if keep_alpha { ExtendedColorType::Rgba8 } else { ExtendedColorType::Rgb8 };
     fn write(mut enc: impl ImageEncoder, icc: Option<&[u8]>, data: &[u8], w: u32, h: u32, color: ExtendedColorType) -> Result<()> {
         if let Some(icc) = icc
             && let Err(e) = enc.set_icc_profile(icc.to_vec())
@@ -872,6 +893,35 @@ fn encode_image(img: &RgbaImage, format: ExportFormat, opts: &ExportOptions, icc
         ExportFormat::Jpeg => write(codecs::jpeg::JpegEncoder::new_with_quality(&mut out, opts.jpeg_quality.clamp(1, 100)), icc, data, w, h, color)?,
         ExportFormat::Webp => write(codecs::webp::WebPEncoder::new_lossless(&mut out), icc, data, w, h, color)?,
         ExportFormat::Png => write(codecs::png::PngEncoder::new(&mut out), icc, data, w, h, color)?,
+        ExportFormat::Tiff => unreachable!("encoded above"),
+    }
+    Ok(out)
+}
+
+/// 16-bit TIFF, losslessly compressed the way darktable and others write theirs. (The
+/// `image` crate's encoder can't compress or mark the fourth channel as alpha.)
+fn encode_tiff(samples: &[u16], w: u32, h: u32, alpha: bool, icc: Option<&[u8]>) -> Result<Vec<u8>> {
+    use tiff::encoder::{Compression, DeflateLevel, Predictor, TiffEncoder, colortype};
+    use tiff::tags::Tag;
+    fn write<C: colortype::ColorType<Inner = u16>>(out: &mut Vec<u8>, samples: &[u16], w: u32, h: u32, alpha: bool, icc: Option<&[u8]>) -> Result<()> {
+        let mut enc = TiffEncoder::new(std::io::Cursor::new(out))?
+            .with_compression(Compression::Deflate(DeflateLevel::Fast))
+            .with_predictor(Predictor::Horizontal);
+        let mut img = enc.new_image::<C>(w, h)?;
+        if alpha {
+            // 2 = unassociated: colours aren't premultiplied.
+            img.encoder().write_tag(Tag::ExtraSamples, &[2u16][..])?;
+        }
+        if let Some(icc) = icc {
+            img.encoder().write_tag(Tag::IccProfile, icc)?;
+        }
+        Ok(img.write_data(samples)?)
+    }
+    let mut out = Vec::new();
+    if alpha {
+        write::<colortype::RGBA16>(&mut out, samples, w, h, alpha, icc)?;
+    } else {
+        write::<colortype::RGB16>(&mut out, samples, w, h, alpha, icc)?;
     }
     Ok(out)
 }
@@ -884,21 +934,23 @@ pub fn save_mask(mask: &GrayImage, path: &Path) -> Result<()> {
 }
 
 /// Multiplies the image's alpha by a matte (255 = keep).
-pub fn apply_matte(img: &RgbaImage, matte: &GrayImage) -> RgbaImage {
-    RgbaImage::from_fn(img.width(), img.height(), |x, y| {
+pub fn apply_matte(img: &Photo, matte: &GrayImage) -> Photo {
+    Photo::from_fn(img.width(), img.height(), |x, y| {
         let mut p = *img.get_pixel(x, y);
-        p.0[3] = ((p.0[3] as u32 * matte.get_pixel(x, y).0[0] as u32 + 127) / 255) as u8;
+        p.0[3] = ((p.0[3] as u32 * matte.get_pixel(x, y).0[0] as u32 + 127) / 255) as u16;
         p
     })
 }
 
-/// Composites `img` over a solid background colour.
-fn flatten(img: &RgbaImage, bg: [u8; 3]) -> image::RgbImage {
-    image::RgbImage::from_fn(img.width(), img.height(), |x, y| {
-        let p = img.get_pixel(x, y).0;
-        let a = p[3] as u32;
-        image::Rgb(std::array::from_fn(|c| ((p[c] as u32 * a + bg[c] as u32 * (255 - a) + 127) / 255) as u8))
-    })
+/// Composites `img` over a solid background colour; returns RGB samples.
+fn flatten(img: &Photo, bg: [u8; 3]) -> Vec<u16> {
+    let bg = bg.map(|v| v as u64 * 257);
+    let mut out = Vec::with_capacity(img.as_raw().len() / 4 * 3);
+    for p in img.pixels() {
+        let a = p.0[3] as u64;
+        out.extend((0..3).map(|c| ((p.0[c] as u64 * a + bg[c] * (65535 - a) + 32767) / 65535) as u16));
+    }
+    out
 }
 
 // ---------------------------------------------------------------- app
@@ -1553,7 +1605,7 @@ impl MendApp {
         }
     }
 
-    fn commit_result(&mut self, img: RgbaImage, note: String) {
+    fn commit_result(&mut self, img: Photo, note: String) {
         let Some(doc) = &mut self.doc else { return };
         let resized = img.dimensions() != doc.image.dimensions();
         doc.commit(img);
@@ -2794,7 +2846,7 @@ mod selftest {
         ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
             let [w, h] = img.resolution();
             let rgba: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
-            if let Some(i) = RgbaImage::from_raw(w as u32, h as u32, rgba) {
+            if let Some(i) = image::RgbaImage::from_raw(w as u32, h as u32, rgba) {
                 let _ = i.save(&path);
                 eprintln!("selftest: wrote {}", path.display());
             }
@@ -3106,7 +3158,7 @@ mod selftest {
             }
             5 if sc.frame > 3 && std::env::var_os("MEND_SELFTEST_EXPORT").is_some() && !app.export_open => {
                 app.export_open = true;
-                app.s.export.format = ExportFormat::Jpeg;
+                app.s.export.format = ExportFormat::Tiff;
                 sc.frame = 0;
             }
             5 if sc.frame > 30 && app.export_open => {
@@ -3148,7 +3200,7 @@ mod selftest {
         let (stage, out) = (sc.stage, sc.out.clone());
         let edit = |app: &mut MendApp| {
             let d = app.doc.as_mut().unwrap();
-            let mut img = d.image.clone();
+            let mut img = (*d.image).clone();
             image::imageops::invert(&mut img);
             d.commit(img);
         };
@@ -3266,7 +3318,7 @@ mod selftest {
         };
         let info = |app: &MendApp, label: &str| {
             let d = app.doc.as_ref().unwrap();
-            let transparent = d.image.pixels().filter(|p| p.0[3] < 128).count();
+            let transparent = d.image.pixels().filter(|p| p.0[3] < 32768).count();
             eprintln!(
                 "selftest: {label}: {}x{}, undo {}, transparent px {transparent}, selection px {}, status '{}', error {:?}",
                 d.image.width(),
@@ -3430,7 +3482,7 @@ mod export_tests {
     fn failed_export_keeps_the_existing_file() {
         let p = tmp("precious.webp");
         std::fs::write(&p, b"precious").unwrap();
-        let wide = RgbaImage::new(16_400, 2);
+        let wide = Photo::new(16_400, 2);
         assert!(save_image(&wide, &p, &ExportOptions::default(), None).is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"precious");
     }
@@ -3449,7 +3501,7 @@ mod export_tests {
         assert_eq!(imgio::load(&tmp("really-png.jpg")).unwrap().image, sample());
 
         // JPEG with an EXIF block saying "rotate 90° clockwise" (orientation 6).
-        let img = RgbaImage::from_fn(60, 40, |x, _| image::Rgba(if x < 30 { [250, 0, 0, 255] } else { [0, 0, 250, 255] }));
+        let img = Photo::from_fn(60, 40, |x, _| image::Rgba(if x < 30 { [64_000, 0, 0, 65535] } else { [0, 0, 64_000, 65535] }));
         let p = tmp("sideways.jpg");
         save_image(&img, &p, &ExportOptions::default(), None).unwrap();
         let jpg = std::fs::read(&p).unwrap();
@@ -3464,7 +3516,7 @@ mod export_tests {
         let up = imgio::load(&p).unwrap().image;
         assert_eq!(up.dimensions(), (40, 60));
         // What was on the left is now at the top.
-        assert!(up.get_pixel(20, 5).0[0] > 200 && up.get_pixel(20, 55).0[2] > 200);
+        assert!(up.get_pixel(20, 5).0[0] > 50_000 && up.get_pixel(20, 55).0[2] > 50_000);
     }
 
     #[test]
@@ -3480,8 +3532,8 @@ mod export_tests {
         assert_eq!(free_file_name(Some(&d), "IMG", "mend", "png"), "IMG_mend.png");
     }
 
-    fn sample() -> RgbaImage {
-        RgbaImage::from_fn(200, 100, |x, y| image::Rgba([(x % 256) as u8, (y * 2) as u8, ((x * y) % 256) as u8, if x < 20 { 0 } else { 255 }]))
+    fn sample() -> Photo {
+        Photo::from_fn(200, 100, |x, y| image::Rgba([x % 256, y * 2, (x * y) % 256, if x < 20 { 0 } else { 255 }].map(|v| v as u16 * 257)))
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -3500,6 +3552,22 @@ mod export_tests {
             assert_eq!((back.width(), back.height()), (100, 50), "{f:?}");
             // PNG/WebP keep alpha by default; JPEG can't.
             assert_eq!(back.color().has_alpha(), f != ExportFormat::Jpeg, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn tiff_round_trip_is_exact_at_16_bits() {
+        // Values 8 bits can't hold, with and without transparency, over several strips.
+        for alpha in [false, true] {
+            let img = Photo::from_fn(700, 500, |x, y| {
+                let a = if alpha { (x * 93) as u16 } else { u16::MAX };
+                image::Rgba([(x * 91 + 1) as u16, (y * 131 + 7) as u16, (x * y) as u16, a])
+            });
+            let p = tmp("deep.tif");
+            save_image(&img, &p, &ExportOptions::default(), None).unwrap();
+            let (back, _) = imgio::decode(&p).unwrap();
+            assert_eq!(back.color(), if alpha { image::ColorType::Rgba16 } else { image::ColorType::Rgb16 });
+            assert!(back.into_rgba16() == img, "alpha {alpha}");
         }
     }
 
